@@ -32,16 +32,25 @@ use std::sync::{
     Arc, Mutex,
 };
 
+/// Builds a `WorkItemReference` with the given native key and no
+/// cross-project hint — shared by every test that only cares whether `key`
+/// round-trips through construction unchanged, not about the
+/// `cross_project` field. Covers both the Tier 1 shape test and the Tier 2
+/// per-tracker native-key-shape boundary tests below.
+fn reference_with_key(key: &str) -> WorkItemReference {
+    WorkItemReference {
+        key: key.to_string(),
+        cross_project: None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tier 1: specification tests — WorkItemReference / CrossProjectHint
 // ---------------------------------------------------------------------------
 
 #[test]
 fn test_work_item_reference_stores_key_verbatim() {
-    let reference = WorkItemReference {
-        key: "PROJ-789".to_string(),
-        cross_project: None,
-    };
+    let reference = reference_with_key("PROJ-789");
 
     assert_eq!(reference.key, "PROJ-789");
 }
@@ -278,55 +287,37 @@ fn test_tracker_kind_is_copy() {
 
 #[test]
 fn test_work_item_reference_accepts_github_numeric_key() {
-    let reference = WorkItemReference {
-        key: "123".to_string(),
-        cross_project: None,
-    };
+    let reference = reference_with_key("123");
     assert_eq!(reference.key, "123");
 }
 
 #[test]
 fn test_work_item_reference_accepts_azure_devops_numeric_key() {
-    let reference = WorkItemReference {
-        key: "456".to_string(),
-        cross_project: None,
-    };
+    let reference = reference_with_key("456");
     assert_eq!(reference.key, "456");
 }
 
 #[test]
 fn test_work_item_reference_accepts_jira_project_key() {
-    let reference = WorkItemReference {
-        key: "PROJ-789".to_string(),
-        cross_project: None,
-    };
+    let reference = reference_with_key("PROJ-789");
     assert_eq!(reference.key, "PROJ-789");
 }
 
 #[test]
 fn test_work_item_reference_accepts_linear_team_key() {
-    let reference = WorkItemReference {
-        key: "ENG-12".to_string(),
-        cross_project: None,
-    };
+    let reference = reference_with_key("ENG-12");
     assert_eq!(reference.key, "ENG-12");
 }
 
 #[test]
 fn test_work_item_reference_preserves_empty_key_without_panic() {
-    let reference = WorkItemReference {
-        key: String::new(),
-        cross_project: None,
-    };
+    let reference = reference_with_key("");
     assert_eq!(reference.key, "");
 }
 
 #[test]
 fn test_work_item_reference_preserves_unicode_key() {
-    let reference = WorkItemReference {
-        key: "名前-42".to_string(),
-        cross_project: None,
-    };
+    let reference = reference_with_key("名前-42");
     assert_eq!(reference.key, "名前-42");
 }
 
@@ -433,10 +424,7 @@ impl IssueTrackerProvider for MockProvider {
 /// A throwaway reference used by tests that don't care about its content,
 /// only about how the provider dispatches on it.
 fn arbitrary_reference() -> WorkItemReference {
-    WorkItemReference {
-        key: "1".to_string(),
-        cross_project: None,
-    }
+    reference_with_key("1")
 }
 
 #[tokio::test]
