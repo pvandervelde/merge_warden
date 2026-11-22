@@ -11,17 +11,22 @@
 //! [`IssueTrackerError`]); it never imports a concrete tracker's SDK or HTTP
 //! client, and it never matches on [`TrackerKind`] for branching logic.
 //!
-//! This task (3.0) scaffolds the crate and the tracker-agnostic contract
-//! only. Per-tracker adapters (`github`, `azure_devops`, `jira`, `gitlab`,
-//! `linear`), the `TrackerProfile`/`TrackerConfig` configuration split, and
-//! the full `TrackerKind` variant set are introduced in later tasks (Task 4
-//! onward). [`TrackerKind`] exists here only as the minimal enum
-//! [`IssueTrackerProvider::kind`] must return to compile.
+//! Task 3.0 scaffolded the crate and the tracker-agnostic contract only,
+//! with `TrackerKind` present as a single-variant placeholder. Task 4.0
+//! replaces that placeholder with the full variant set and introduces the
+//! [`TrackerProfile`]/[`TrackerConfig`] operator/repository trust-tier split
+//! and the shared project-scoping charset validator — see the [`config`]
+//! module. Per-tracker adapters (`github`, `azure_devops`, `jira`, `gitlab`,
+//! `linear`) are introduced in later tasks (Task 7/9 onward).
 
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
 
 use async_trait::async_trait;
+
+pub mod config;
+
+pub use config::{TrackerConfig, TrackerKind, TrackerProfile};
 
 /// A work-item reference extracted from a PR title/body by the existing
 /// pattern match, re-expressed in a form an [`IssueTrackerProvider`] can
@@ -109,21 +114,6 @@ pub enum IssueTrackerError {
     /// The tracker configuration itself is invalid.
     #[error("issue tracker configuration is invalid: {0}")]
     InvalidConfiguration(String),
-}
-
-/// Identifies which issue tracker an [`IssueTrackerProvider`] implementation
-/// serves.
-///
-/// This is a **minimal placeholder** for this task only: it exists solely so
-/// [`IssueTrackerProvider::kind`] has a concrete, comparable return type and
-/// the trait compiles. The full variant set (`AzureDevOps`, `Jira`,
-/// `GitLab`, `Linear`) is added in Task 4 alongside `TrackerProfile` and
-/// `TrackerConfig`; do not treat the single `GitHub` variant here as the
-/// final shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrackerKind {
-    /// The `github` adapter.
-    GitHub,
 }
 
 /// Resolves work-item references against a configured issue tracker.
