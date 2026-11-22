@@ -1,0 +1,16 @@
+[package]
+authors.workspace = true
+description = "Tracker-agnostic types and the IssueTrackerProvider port trait backing pluggable work-item reference verification (ADR-007)"
+edition = "2021"
+license-file.workspace = true
+name = "merge_warden_issue_trackers"
+version.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = "=1.12.0"
+tokio = { workspace = true, features = ["full"] }
