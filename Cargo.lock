@@ -2850,6 +2850,7 @@ dependencies = [
  "lazy_static",
  "lru",
  "merge_warden_developer_platforms",
+ "merge_warden_issue_trackers",
  "proptest",
  "regex",
  "serde",

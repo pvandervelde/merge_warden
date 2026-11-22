@@ -8,6 +8,7 @@ version.workspace = true
 
 [dependencies]
 merge_warden_developer_platforms = { path = "../developer_platforms" }
+merge_warden_issue_trackers = { path = "../issue_trackers" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 indoc = "2.0.6"

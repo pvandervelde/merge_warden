@@ -96,6 +96,10 @@ use errors::MergeWardenError;
 use serde::Deserialize;
 use tracing::{debug, error, info, instrument, warn};
 
+/// Tracker-agnostic issue-tracker abstraction (ADR-007), re-exported from
+/// `merge_warden_issue_trackers`.
+pub mod issue_tracking;
+
 pub mod labels;
 pub mod size;
 pub mod validation_result;
