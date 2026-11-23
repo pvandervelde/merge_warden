@@ -310,38 +310,37 @@ pub fn validate_scoping_identifier(
 
     match charset {
         ScopingCharset::AlphanumericDashUnderscoreDot => {
-            reject_disallowed_characters(field_name, value, is_alphanumeric_dash_underscore_dot)
+            reject_disallowed_characters(field_name, value, |c| {
+                is_alphanumeric_plus(c, &['-', '_', '.'])
+            })
         }
         ScopingCharset::AlphanumericDashUnderscore => {
-            reject_disallowed_characters(field_name, value, is_alphanumeric_dash_underscore)
+            reject_disallowed_characters(field_name, value, |c| {
+                is_alphanumeric_plus(c, &['-', '_'])
+            })
         }
         ScopingCharset::PathSegments => {
-            reject_disallowed_characters(field_name, value, is_path_segment_character)?;
+            reject_disallowed_characters(field_name, value, |c| {
+                is_alphanumeric_plus(c, &['-', '_', '.', '/'])
+            })?;
             reject_invalid_path_segment_structure(field_name, value)
         }
     }
 }
 
-/// Permitted-character predicate for
-/// [`ScopingCharset::AlphanumericDashUnderscoreDot`]: ASCII letters,
-/// digits, `-`, `_`, `.`.
-fn is_alphanumeric_dash_underscore_dot(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
-}
-
-/// Permitted-character predicate for
-/// [`ScopingCharset::AlphanumericDashUnderscore`]: ASCII letters, digits,
-/// `-`, `_`.
-fn is_alphanumeric_dash_underscore(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
-}
-
-/// Permitted-character predicate for [`ScopingCharset::PathSegments`]:
-/// ASCII letters, digits, `-`, `_`, `.`, `/`. Segment structure (leading/
-/// trailing `/`, empty segments, segment count) is checked separately by
-/// [`reject_invalid_path_segment_structure`].
-fn is_path_segment_character(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')
+/// The single permitted-character predicate backing every
+/// [`ScopingCharset`] variant: `true` iff `c` is an ASCII letter/digit, or
+/// one of the variant-specific punctuation characters in `extra_allowed`.
+///
+/// Each [`ScopingCharset`] variant permits the same ASCII-alphanumeric base
+/// set and differs only in which punctuation it adds on top — see that
+/// enum's own variant docs for the permitted set each call site passes.
+/// [`ScopingCharset::PathSegments`]' segment structure (leading/trailing
+/// `/`, empty segments, segment count) is checked separately by
+/// [`reject_invalid_path_segment_structure`]; this predicate only gates
+/// individual characters.
+fn is_alphanumeric_plus(c: char, extra_allowed: &[char]) -> bool {
+    c.is_ascii_alphanumeric() || extra_allowed.contains(&c)
 }
 
 /// Rejects `value` if it contains any character for which `is_allowed`
