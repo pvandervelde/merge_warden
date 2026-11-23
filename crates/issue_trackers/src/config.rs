@@ -295,8 +295,10 @@ pub enum ScopingCharset {
 ///   is a member of any permitted charset table in §3.5;
 /// - for [`ScopingCharset::PathSegments`] specifically (where `/` *is*
 ///   permitted, so the general charset check above cannot catch a bare
-///   `//`): a leading or trailing `/`, an empty segment, or fewer than two
-///   `/`-separated segments.
+///   `//`): a leading or trailing `/`, an empty segment, fewer than two
+///   `/`-separated segments, or any segment that is exactly `.` or `..`
+///   (a traversal segment, as opposed to a `.` character used within a
+///   segment name such as `my.group`).
 pub fn validate_scoping_identifier(
     field_name: &str,
     value: &str,
@@ -363,7 +365,15 @@ fn reject_disallowed_characters(
 /// permitted characters: at least two `/`-separated segments
 /// (`group[/subgroup]/project`), none of which may be empty — which also
 /// rejects a leading `/`, a trailing `/`, and a bare `//` anywhere in the
-/// value, since each of those produces an empty segment when split on `/`.
+/// value, since each of those produces an empty segment when split on `/`
+/// — and none of which may be the literal traversal segment `.` or `..`.
+///
+/// The `.` and `..` rejection is distinct from the charset check in
+/// [`validate_scoping_identifier`]: `.` is a permitted *character* within a
+/// segment (e.g. `my.group`), but a whole segment that is exactly `.` or
+/// `..` changes the effective GitLab API request target once the adapter
+/// concatenates `project_path` into a URL, so it must be rejected
+/// regardless of how many other valid segments surround it.
 fn reject_invalid_path_segment_structure(
     field_name: &str,
     value: &str,
@@ -379,6 +389,15 @@ fn reject_invalid_path_segment_structure(
     if segments.iter().any(|segment| segment.is_empty()) {
         return Err(IssueTrackerError::InvalidConfiguration(format!(
             "{field_name} must not have a leading slash, a trailing slash, or an empty segment"
+        )));
+    }
+
+    if segments
+        .iter()
+        .any(|segment| *segment == "." || *segment == "..")
+    {
+        return Err(IssueTrackerError::InvalidConfiguration(format!(
+            "{field_name} must not contain a '.' or '..' path segment"
         )));
     }
 
