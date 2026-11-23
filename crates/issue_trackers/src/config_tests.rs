@@ -1308,6 +1308,62 @@ fn test_validate_scoping_identifier_project_path_rejects_single_segment_without_
 }
 
 // ---------------------------------------------------------------------------
+// Tier 2: adversarial — validate_scoping_identifier: project_path dot-segment
+// traversal (security gap: `.`/`..` are permitted *characters* in the
+// PathSegments charset, but a whole `.` or `..` *segment* changes the
+// effective GitLab API request target once the adapter concatenates
+// `project_path` into a URL — §3.5's own stated rationale for this
+// validator existing at all. `reject_invalid_path_segment_structure`
+// currently only checks segment count and emptiness, so these must fail
+// against the unfixed implementation.)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_validate_scoping_identifier_project_path_rejects_double_dot_traversal_segments() {
+    assert_scoping_identifier_rejected(
+        "project_path",
+        "group/../../secret",
+        ScopingCharset::PathSegments,
+    );
+}
+
+#[test]
+fn test_validate_scoping_identifier_project_path_rejects_single_dot_segment() {
+    assert_scoping_identifier_rejected("project_path", "a/./b", ScopingCharset::PathSegments);
+}
+
+#[test]
+fn test_validate_scoping_identifier_project_path_rejects_leading_double_dot_segment() {
+    assert_scoping_identifier_rejected(
+        "project_path",
+        "../etc/passwd",
+        ScopingCharset::PathSegments,
+    );
+}
+
+#[test]
+fn test_validate_scoping_identifier_project_path_rejects_trailing_double_dot_segment() {
+    assert_scoping_identifier_rejected(
+        "project_path",
+        "group/subgroup/..",
+        ScopingCharset::PathSegments,
+    );
+}
+
+#[test]
+fn test_validate_scoping_identifier_project_path_accepts_literal_dot_within_segment_name() {
+    // The charset table explicitly permits `.` as a *character* — only a
+    // whole `.`/`..` *segment* is the traversal hazard. A fix that
+    // overcorrects by rejecting any segment containing `.` anywhere would
+    // break legitimate dotted group/project names and must fail this test.
+    assert_scoping_identifier_accepted(
+        "project_path",
+        "my.group/my.project",
+        ScopingCharset::PathSegments,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Tier 2: adversarial — error variant / diagnosability
 // ---------------------------------------------------------------------------
 
@@ -1473,6 +1529,28 @@ proptest! {
     ) {
         let base = segments.join("/");
         let value = if leading { format!("/{base}") } else { format!("{base}/") };
+        let result = validate_scoping_identifier("project_path", &value, ScopingCharset::PathSegments);
+        prop_assert!(result.is_err());
+    }
+
+    /// Any `project_path` containing a literal `.` or `..` segment anywhere
+    /// among its `/`-separated parts must always be rejected, regardless of
+    /// how many other (individually charset-valid) segments surround it or
+    /// where it is positioned — a `.`/`..` segment can redirect the
+    /// effective GitLab API request target once the adapter concatenates
+    /// `project_path` into a URL (§3.5). This must fail against an
+    /// implementation that only checks segment count/emptiness and ignores
+    /// segment *content*.
+    #[test]
+    fn test_validate_scoping_identifier_project_path_rejects_any_value_containing_a_dot_segment(
+        other_segments in proptest::collection::vec("[A-Za-z0-9][A-Za-z0-9\\-_.]{0,15}", 1..4),
+        dot_segment in prop_oneof![Just(".".to_string()), Just("..".to_string())],
+        insert_at in 0usize..4,
+    ) {
+        let mut segments = other_segments;
+        let index = insert_at.min(segments.len());
+        segments.insert(index, dot_segment);
+        let value = segments.join("/");
         let result = validate_scoping_identifier("project_path", &value, ScopingCharset::PathSegments);
         prop_assert!(result.is_err());
     }
