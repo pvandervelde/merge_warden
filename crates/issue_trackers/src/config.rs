@@ -79,7 +79,7 @@ pub enum TrackerKind {
 /// `#[serde(tag = "kind")]` so the TOML `kind` field selects which
 /// connection fields are required.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TrackerProfile {
     /// Azure DevOps Services (cloud) or Server (on-premises) — `base_url`
     /// distinguishes them. Must be `https://`; see
@@ -147,18 +147,27 @@ impl TrackerProfile {
     /// therefore always valid here by construction — there is nothing to
     /// check.
     ///
-    /// Task 4.0 RED-phase stub: currently accepts every input
-    /// unconditionally. The GREEN implementation must reject any
-    /// non-`https://` `base_url` with
-    /// [`IssueTrackerError::InvalidConfiguration`]. Looping this eagerly
-    /// over every `ApplicationDefaults.tracker_profiles` entry at server
-    /// startup (so a malformed operator profile fails startup rather than
-    /// surfacing on an arbitrary PR event) is Task 6.7's responsibility, not
-    /// this method's — this method only proves the per-profile check
-    /// itself is correct in isolation.
+    /// Looping this eagerly over every `ApplicationDefaults.tracker_profiles`
+    /// entry at server startup (so a malformed operator profile fails
+    /// startup rather than surfacing on an arbitrary PR event) is Task
+    /// 6.7's responsibility, not this method's — this method only proves
+    /// the per-profile check itself is correct in isolation.
     pub fn validate(&self) -> Result<(), IssueTrackerError> {
-        let _ = self;
-        Ok(())
+        let base_url = match self {
+            TrackerProfile::AzureDevOps { base_url, .. } => base_url,
+            TrackerProfile::Jira { base_url, .. } => base_url,
+            TrackerProfile::GitLab { base_url, .. } => base_url,
+            // Linear has no `base_url` field at all — nothing to check.
+            TrackerProfile::Linear { .. } => return Ok(()),
+        };
+
+        if base_url.starts_with("https://") {
+            Ok(())
+        } else {
+            Err(IssueTrackerError::InvalidConfiguration(format!(
+                "tracker profile base_url must start with \"https://\", got: {base_url:?}"
+            )))
+        }
     }
 }
 
@@ -170,7 +179,7 @@ impl TrackerProfile {
 /// `#[serde(tag = "kind")]` so the TOML `kind` field selects which fields
 /// are required.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize, Default)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TrackerConfig {
     /// Default when `tracker` is omitted entirely. Uses the PR's own
     /// repository and the GitHub App installation's existing `Issues: Read`
@@ -277,21 +286,103 @@ pub enum ScopingCharset {
 /// `field_name` is included in the returned error message only, for
 /// maintainer diagnosis; it does not affect which charset is enforced.
 ///
-/// Task 4.0 RED-phase stub: currently accepts every input unconditionally.
-/// The GREEN implementation must reject, with
-/// [`IssueTrackerError::InvalidConfiguration`]:
+/// Rejects, with [`IssueTrackerError::InvalidConfiguration`]:
 ///
-/// - a value containing a scheme delimiter (`://` or a bare `//`), `@`,
-///   `:`, or whitespace;
-/// - any character outside `charset`'s permitted set;
-/// - for [`ScopingCharset::PathSegments`] specifically: a leading or
-///   trailing `/`, an empty segment, or fewer than two segments.
+/// - an empty value;
+/// - any character outside `charset`'s permitted set — this alone covers
+///   every scheme delimiter (`://` or a bare `//`), `@`, `:`, and
+///   whitespace for the non-path charsets, since none of those characters
+///   is a member of any permitted charset table in §3.5;
+/// - for [`ScopingCharset::PathSegments`] specifically (where `/` *is*
+///   permitted, so the general charset check above cannot catch a bare
+///   `//`): a leading or trailing `/`, an empty segment, or fewer than two
+///   `/`-separated segments.
 pub fn validate_scoping_identifier(
     field_name: &str,
     value: &str,
     charset: ScopingCharset,
 ) -> Result<(), IssueTrackerError> {
-    let _ = (field_name, value, charset);
+    if value.is_empty() {
+        return Err(IssueTrackerError::InvalidConfiguration(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+
+    match charset {
+        ScopingCharset::AlphanumericDashUnderscoreDot => {
+            reject_disallowed_characters(field_name, value, is_alphanumeric_dash_underscore_dot)
+        }
+        ScopingCharset::AlphanumericDashUnderscore => {
+            reject_disallowed_characters(field_name, value, is_alphanumeric_dash_underscore)
+        }
+        ScopingCharset::PathSegments => {
+            reject_disallowed_characters(field_name, value, is_path_segment_character)?;
+            reject_invalid_path_segment_structure(field_name, value)
+        }
+    }
+}
+
+/// Permitted-character predicate for
+/// [`ScopingCharset::AlphanumericDashUnderscoreDot`]: ASCII letters,
+/// digits, `-`, `_`, `.`.
+fn is_alphanumeric_dash_underscore_dot(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+/// Permitted-character predicate for
+/// [`ScopingCharset::AlphanumericDashUnderscore`]: ASCII letters, digits,
+/// `-`, `_`.
+fn is_alphanumeric_dash_underscore(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+/// Permitted-character predicate for [`ScopingCharset::PathSegments`]:
+/// ASCII letters, digits, `-`, `_`, `.`, `/`. Segment structure (leading/
+/// trailing `/`, empty segments, segment count) is checked separately by
+/// [`reject_invalid_path_segment_structure`].
+fn is_path_segment_character(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')
+}
+
+/// Rejects `value` if it contains any character for which `is_allowed`
+/// returns `false`. Iterates by `char`, not by byte index, so it never
+/// panics on a non-ASCII UTF-8 boundary.
+fn reject_disallowed_characters(
+    field_name: &str,
+    value: &str,
+    is_allowed: impl Fn(char) -> bool,
+) -> Result<(), IssueTrackerError> {
+    match value.chars().find(|c| !is_allowed(*c)) {
+        Some(bad) => Err(IssueTrackerError::InvalidConfiguration(format!(
+            "{field_name} contains a character that is not permitted: {bad:?}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Enforces the [`ScopingCharset::PathSegments`] structural rules beyond
+/// permitted characters: at least two `/`-separated segments
+/// (`group[/subgroup]/project`), none of which may be empty — which also
+/// rejects a leading `/`, a trailing `/`, and a bare `//` anywhere in the
+/// value, since each of those produces an empty segment when split on `/`.
+fn reject_invalid_path_segment_structure(
+    field_name: &str,
+    value: &str,
+) -> Result<(), IssueTrackerError> {
+    let segments: Vec<&str> = value.split('/').collect();
+
+    if segments.len() < 2 {
+        return Err(IssueTrackerError::InvalidConfiguration(format!(
+            "{field_name} must contain at least two '/'-separated segments"
+        )));
+    }
+
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return Err(IssueTrackerError::InvalidConfiguration(format!(
+            "{field_name} must not have a leading slash, a trailing slash, or an empty segment"
+        )));
+    }
+
     Ok(())
 }
 
