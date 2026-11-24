@@ -397,6 +397,43 @@ fn test_build_github_exempt_client_succeeds() {
     assert!(build_github_exempt_client().is_ok());
 }
 
+/// Proves `build_github_exempt_client`'s own construction logic (not merely
+/// `build_client_with_hardening`'s, which another test already covers)
+/// actually wires in `redirect::Policy::none()`, by driving a real request
+/// through the client it returns. A mutation that replaces this function's
+/// body with `Ok(Default::default())` (a plain `reqwest::Client`, which
+/// follows up to 10 redirects by default) still satisfies
+/// `test_build_github_exempt_client_succeeds`'s bare `.is_ok()` check, since
+/// `reqwest::Client::default()` builds successfully — only a behavioural
+/// check against the client this function actually returns can distinguish
+/// the two.
+#[tokio::test]
+async fn test_build_github_exempt_client_never_follows_a_redirect_response() {
+    let target = spawn_test_server(|stream| {
+        respond_with_fixed_body(stream, "HTTP/1.1 200 OK", b"should-never-be-reached")
+    })
+    .await;
+    let target_url = target.url("/final");
+    let origin = spawn_test_server(move |stream| {
+        let location = target_url.clone();
+        async move { respond_with_redirect(stream, &location).await }
+    })
+    .await;
+    let client = build_github_exempt_client().expect("client");
+
+    let response = send_and_read_capped(client.get(origin.url("/start")))
+        .await
+        .expect("the 302 response itself must be returned to the caller, not an error");
+
+    assert_eq!(response.status, reqwest::StatusCode::FOUND);
+    assert_eq!(
+        target.accept_count(),
+        0,
+        "build_github_exempt_client's own client must never follow the redirect to the second \
+         server, even though points 1 and 3 are exempted"
+    );
+}
+
 #[tokio::test]
 async fn test_round_trip_against_local_server_returns_status_and_body() {
     let server = spawn_test_server(|stream| {
@@ -746,6 +783,25 @@ async fn test_hardened_resolver_rejects_when_every_resolved_address_is_blocked()
     assert!(result.is_err());
 }
 
+/// Asserts the exact text [`AllResolvedAddressesBlockedError`]'s `Display`
+/// impl produces, rather than only ever checking `.is_err()` on the
+/// `Box<dyn Error>` it gets boxed into. A mutation that replaces the `fmt`
+/// body with `Ok(Default::default())` (writing nothing at all) still
+/// satisfies every `result.is_err()` assertion elsewhere in this file, since
+/// the error value itself is unaffected — only its rendered message is
+/// empty — so this test is the only one that can distinguish the two.
+#[test]
+fn test_all_resolved_addresses_blocked_error_display_text_is_informative() {
+    let err = AllResolvedAddressesBlockedError;
+
+    let rendered = err.to_string();
+
+    assert_eq!(
+        rendered,
+        "every DNS-resolved address for this host is blocked (loopback/link-local/private/cloud-metadata)"
+    );
+}
+
 #[tokio::test]
 async fn test_hardened_resolver_blocks_a_rebind_from_public_to_loopback_on_a_later_resolution() {
     // Simulates a hostname whose A record is swapped between an earlier
@@ -929,6 +985,20 @@ async fn test_request_exceeding_the_timeout_by_a_small_margin_fails() {
 // ---------------------------------------------------------------------------
 // Tier 2: response-size cap, boundary and during-streaming enforcement
 // ---------------------------------------------------------------------------
+
+/// Pins the exact value of [`MAX_RESPONSE_BODY_BYTES`] (1 MiB), rather than
+/// only exercising it indirectly through [`send_and_read_capped_with_limit`]
+/// with an arbitrary small limit. Every other test in this block parameterises
+/// the limit explicitly and so would not notice if the production constant
+/// itself silently changed (e.g. `1024 * 1024` becoming `1024 + 1024`, a
+/// mutation cargo-mutants found survives every other test here) — only
+/// [`send_and_read_capped`] (not `_with_limit`) actually consults this
+/// constant, and no other test calls it with a response large enough to
+/// distinguish the two.
+#[test]
+fn test_max_response_body_bytes_is_exactly_one_mebibyte() {
+    assert_eq!(MAX_RESPONSE_BODY_BYTES, 1024 * 1024);
+}
 
 #[tokio::test]
 async fn test_send_and_read_capped_returns_body_when_well_under_the_limit() {
