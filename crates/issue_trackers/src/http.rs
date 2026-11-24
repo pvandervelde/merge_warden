@@ -1,0 +1,354 @@
+//! Shared, hardened outbound-HTTP-client infrastructure for every tracker
+//! adapter (Task 5.0 of the issue-tracker abstraction, ADR-007 /
+//! [issue-tracker.md §6](../../../../docs/spec/interfaces/issue-tracker.md#6-outbound-request-hardening-non-github-adapters)).
+//!
+//! This module is the **only** sanctioned way any adapter in this crate
+//! constructs a `reqwest::Client` or reads a response body for a
+//! `base_url`-bearing tracker connection (tasks.md 5.6). It implements, in
+//! one place, the five outbound-request-hardening requirements every
+//! non-GitHub adapter (`azure_devops`, `jira`, `gitlab`, `linear`) must
+//! apply without exception, and the subset (points 2, 4, 5) the `github`
+//! adapter applies despite its explicit exemption from points 1 and 3 (its
+//! target host is the fixed, compiled-in `api.github.com`, never an
+//! operator- or repository-supplied value):
+//!
+//! 1. **HTTPS-only** — [`build_hardened_client`] unconditionally enables
+//!    `reqwest::ClientBuilder::https_only(true)` as defense-in-depth beyond
+//!    [`TrackerProfile::validate`]'s config-time string check: even if a
+//!    malformed `base_url` ever slipped past that check, the HTTP client
+//!    itself refuses to make a plaintext request.
+//! 2. **No automatic redirect-following** — every client this module builds
+//!    (including [`build_github_exempt_client`]) is constructed with
+//!    `redirect::Policy::none()`, unconditionally.
+//! 3. **Post-DNS-resolution IP blocking** — [`HardenedResolver`] wraps an
+//!    inner `reqwest::dns::Resolve` implementation and filters every
+//!    resolved address through [`is_blocked_address`] *after* resolution,
+//!    not by inspecting the hostname string. This is the DNS-rebinding-safe
+//!    mechanism: a hostname that resolves to a public address at one moment
+//!    and a private/loopback/link-local/cloud-metadata address at another is
+//!    still blocked whenever the unsafe address is actually the one
+//!    returned, because the check runs on every resolution, not once at
+//!    config-validation time. [`build_hardened_client`] installs
+//!    [`HardenedResolver`] as the client's DNS resolver;
+//!    [`build_github_exempt_client`] deliberately does not (§6's exemption).
+//! 4. **Per-request timeout** — [`DEFAULT_REQUEST_TIMEOUT`], applied to
+//!    every client this module builds.
+//! 5. **Response-size cap enforced while streaming** —
+//!    [`send_and_read_capped`] reads the response body one chunk at a time
+//!    via `reqwest::Response::chunk`, aborting as soon as the accumulated
+//!    size exceeds [`MAX_RESPONSE_BODY_BYTES`], rather than buffering the
+//!    full body (e.g. via `Response::bytes`) before checking its length.
+//! 6. **Defence-in-depth redirect-target re-validation** —
+//!    [`revalidate_redirect_target`] re-applies the https-only and
+//!    IP-blocking checks to a `Location` header value. This is expected to
+//!    be dead code in the normal flow (`redirect::Policy::none()` already
+//!    prevents `reqwest` from following any redirect at all), but is
+//!    exercised directly by its own tests per tasks.md 5.4's explicit
+//!    "spec-anticipated, not speculative" framing.
+//!
+//! # Chosen DNS-rebinding-safety mechanism
+//!
+//! `reqwest` does not expose a "give me the resolved `SocketAddr` before
+//! connecting" hook on `Client` directly. The mechanism chosen here is a
+//! custom `reqwest::dns::Resolve` implementation ([`HardenedResolver`]) that
+//! wraps an inner resolver (production code uses [`SystemResolver`], a thin
+//! wrapper around `tokio::net::lookup_host` — `reqwest`'s own built-in
+//! resolver, `gai::GaiResolver`, is a private implementation detail of the
+//! `reqwest` crate and cannot be named or wrapped from outside it), performs
+//! the lookup, and filters the resolved addresses through
+//! [`is_blocked_address`] before returning them to `reqwest`'s connector —
+//! so a blocked address is never even attempted for a TCP connect,
+//! regardless of which hostname produced it or when. [`HardenedResolver`] is
+//! generic over its inner resolver specifically so this crate's own test
+//! suite can inject a deterministic fake resolver instead of performing real
+//! DNS lookups (see `http_tests.rs`).
+
+use std::{net::IpAddr, sync::Arc, time::Duration};
+
+use crate::{config::TrackerProfile, IssueTrackerError};
+
+/// Maximum time a single outbound tracker request (connect + send + receive
+/// headers + receive body) may take before it is abandoned (§6 point 4).
+/// Not currently operator-configurable — one fixed, conservative bound
+/// shared by every client this module builds.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum number of response-body bytes [`send_and_read_capped`] will
+/// accumulate from a single outbound tracker response before abandoning the
+/// request and returning [`IssueTrackerError::RequestFailed`] (§6 point 5).
+/// Enforced while streaming the body, never after buffering it in full.
+pub const MAX_RESPONSE_BODY_BYTES: u64 = 1024 * 1024;
+
+/// The status code and (capped) body bytes of a completed outbound tracker
+/// request, as read by [`send_and_read_capped`]. Deliberately carries no
+/// tracker-specific interpretation (e.g. "is this an auth failure") — that
+/// mapping is each adapter's own responsibility (Task 9), since different
+/// trackers signal authentication failure with different status codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CappedResponse {
+    /// The HTTP status code the tracker responded with.
+    pub status: reqwest::StatusCode,
+    /// The response body, truncated to at most [`MAX_RESPONSE_BODY_BYTES`]
+    /// bytes read — this field is only ever populated when the body did not
+    /// exceed the cap; an oversized body produces
+    /// [`IssueTrackerError::RequestFailed`] instead of a partially-filled
+    /// value here.
+    pub body: Vec<u8>,
+}
+
+/// Returns `true` iff `addr` falls inside one of the loopback, link-local,
+/// private, or cloud-metadata ranges §6 point 3 requires every non-GitHub
+/// adapter to block, checked against an address obtained *after* DNS
+/// resolution (never a hostname string):
+///
+/// - IPv4: `127.0.0.0/8` (loopback), `169.254.0.0/16` (link-local; covers the
+///   `169.254.169.254` cloud-metadata address), `10.0.0.0/8`,
+///   `172.16.0.0/12`, `192.168.0.0/16` (private-use).
+/// - IPv6: `::1` (loopback), `fe80::/10` (link-local),
+///   `fc00::/7` (unique local).
+///
+/// This function is pure and synchronous specifically so it can be unit- and
+/// property-tested directly against every range boundary without needing a
+/// real network call or DNS lookup for any case; [`HardenedResolver`] is the
+/// only production call site.
+pub fn is_blocked_address(addr: IpAddr) -> bool {
+    // Intentionally incomplete (TDD RED): see http_tests.rs for the full
+    // per-range adversarial and property-based suite this stub must satisfy
+    // once implemented. Implementing this correctly, including the IPv6
+    // ranges and every boundary, is GREEN's job.
+    let _ = addr;
+    false
+}
+
+/// The default inner resolver [`HardenedResolver::new`] wraps in production:
+/// performs ordinary OS-level DNS resolution via `tokio::net::lookup_host`.
+///
+/// `reqwest`'s own built-in resolver (`gai::GaiResolver`) is a private
+/// implementation detail of the `reqwest` crate — it cannot be named or
+/// wrapped from outside it — so this crate provides its own minimal
+/// equivalent instead, used only as [`HardenedResolver`]'s default inner
+/// resolver.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemResolver;
+
+impl reqwest::dns::Resolve for SystemResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            // The port passed here is irrelevant: `reqwest::dns::Resolve`'s
+            // own documentation states any explicit port in the request URL
+            // overrides whatever port the resolved `SocketAddr`s carry.
+            // Passing an owned `(String, u16)` (rather than `(&str, u16)`)
+            // keeps the resolved iterator's type fully `'static`-owned, with
+            // no lifetime tied back to this function's local `host` binding.
+            let addrs = tokio::net::lookup_host((host, 0)).await?;
+            Ok(Box::new(addrs) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// A `reqwest::dns::Resolve` implementation that performs ordinary DNS
+/// resolution via an inner resolver (`R`), then is intended to filter every
+/// resolved address through [`is_blocked_address`] before `reqwest`'s
+/// connector ever attempts a TCP connection to it — the DNS-rebinding-safe
+/// mechanism required by §6 point 3 (see the module-level documentation for
+/// why a custom resolver, rather than a hostname-string check, is
+/// necessary).
+///
+/// Generic over its inner resolver so production code
+/// ([`HardenedResolver::new`]) wraps [`SystemResolver`], while this crate's
+/// test suite can wrap a deterministic fake resolver instead
+/// ([`HardenedResolver::with_inner`]), making the DNS-rebinding tests fully
+/// deterministic and independent of real DNS infrastructure.
+#[derive(Clone)]
+pub struct HardenedResolver<R = SystemResolver> {
+    /// The resolver consulted for the underlying lookup before filtering.
+    inner: R,
+}
+
+impl HardenedResolver<SystemResolver> {
+    /// Builds a [`HardenedResolver`] wrapping [`SystemResolver`] — the
+    /// production constructor.
+    pub fn new() -> Self {
+        Self {
+            inner: SystemResolver,
+        }
+    }
+}
+
+impl Default for HardenedResolver<SystemResolver> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<R> HardenedResolver<R> {
+    /// Builds a [`HardenedResolver`] wrapping an arbitrary inner resolver.
+    /// [`build_github_exempt_client`]'s non-blocking path does not use this
+    /// constructor at all (that path skips [`HardenedResolver`] entirely, per
+    /// §6's GitHub exemption from point 3) — this constructor exists
+    /// primarily so this crate's own tests can inject a deterministic fake
+    /// resolver (see `http_tests.rs`).
+    pub fn with_inner(inner: R) -> Self {
+        Self { inner }
+    }
+}
+
+impl<R> reqwest::dns::Resolve for HardenedResolver<R>
+where
+    R: reqwest::dns::Resolve + Clone + 'static,
+{
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            // Intentionally incomplete (TDD RED): this currently forwards
+            // every resolved address unfiltered. GREEN must filter the
+            // returned `Addrs` through `is_blocked_address`, failing the
+            // resolution (returning `Err`) when every resolved address for
+            // `name` is blocked, rather than silently dropping just the
+            // blocked ones and succeeding with an empty set.
+            inner.resolve(name).await
+        })
+    }
+}
+
+/// Builds the hardened `reqwest::Client` every non-GitHub adapter
+/// (`azure_devops`, `jira`, `gitlab`, `linear`) must use for outbound
+/// requests against `profile`'s connection (§6, full checklist, no
+/// exemptions).
+///
+/// Re-runs [`TrackerProfile::validate`]'s HTTPS-only string check before
+/// constructing the client (surfacing the same
+/// [`IssueTrackerError::InvalidConfiguration`] Task 4 already defines for a
+/// malformed `base_url`), then additionally enables
+/// `reqwest::ClientBuilder::https_only(true)` on the client itself — the §6
+/// point 1 defense-in-depth layer beyond the config-time string check — and
+/// installs [`HardenedResolver`] as the client's DNS resolver (§6 point 3).
+pub fn build_hardened_client(
+    profile: &TrackerProfile,
+) -> Result<reqwest::Client, IssueTrackerError> {
+    profile.validate()?;
+    let resolver: Arc<dyn reqwest::dns::Resolve> = Arc::new(HardenedResolver::new());
+    build_client_with_hardening(Some(resolver), true, DEFAULT_REQUEST_TIMEOUT)
+}
+
+/// Builds the hardened `reqwest::Client` the `github` adapter uses (§6's
+/// explicit exemption from points 1 and 3): no `https_only` enforcement and
+/// no [`HardenedResolver`] IP-blocking, because the GitHub adapter's target
+/// host is the fixed, compiled-in `api.github.com`, never an operator- or
+/// repository-supplied value. Still redirect-disabled and timeout-bounded
+/// (points 2 and 4 apply unconditionally to every adapter, `github`
+/// included).
+pub fn build_github_exempt_client() -> Result<reqwest::Client, IssueTrackerError> {
+    build_client_with_hardening(None, false, DEFAULT_REQUEST_TIMEOUT)
+}
+
+/// Shared client-construction mechanics behind both [`build_hardened_client`]
+/// and [`build_github_exempt_client`] — the single place `redirect::Policy`,
+/// the per-request timeout, `https_only`, and the (optional) DNS resolver
+/// override are actually wired into a `reqwest::ClientBuilder`. `resolver`
+/// is `None` for [`build_github_exempt_client`] (§6 point 3's exemption —
+/// `reqwest`'s own built-in resolver is used, untouched) and
+/// `Some(Arc::new(HardenedResolver::new()))` for [`build_hardened_client`].
+///
+/// `pub(crate)` (rather than a private free function) only so this crate's
+/// own test suite (`http_tests.rs`, included as a submodule of this file)
+/// can call it directly with a deterministic fake resolver and a relaxed
+/// `https_only` flag, to exercise redirect/timeout/response-cap/
+/// resolver-wiring behaviour against a local plaintext test double without
+/// needing a TLS-terminated server — the two public functions above are the
+/// only construction path available to an adapter outside this module.
+pub(crate) fn build_client_with_hardening(
+    resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
+    https_only: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, IssueTrackerError> {
+    // Intentionally incomplete (TDD RED): none of `resolver`, `https_only`,
+    // or `timeout` are wired into the builder yet, and redirect-following is
+    // not yet disabled. See http_tests.rs for the full adversarial suite
+    // this stub is not yet expected to satisfy — GREEN must call
+    // `.redirect(reqwest::redirect::Policy::none())`, `.timeout(timeout)`,
+    // `.https_only(https_only)` unconditionally, and, when `resolver` is
+    // `Some(_)`, `.dns_resolver(resolver)` on the builder below.
+    let _ = (resolver, https_only, timeout);
+    reqwest::Client::builder().build().map_err(|err| {
+        IssueTrackerError::InvalidConfiguration(format!(
+            "failed to construct hardened HTTP client: {err}"
+        ))
+    })
+}
+
+/// Executes `request`, reading its response body under
+/// [`MAX_RESPONSE_BODY_BYTES`] (§6 point 5). The only sanctioned way an
+/// adapter in this crate consumes a tracker response body — calling
+/// `reqwest::Response::bytes`/`text` directly bypasses the cap.
+pub async fn send_and_read_capped(
+    request: reqwest::RequestBuilder,
+) -> Result<CappedResponse, IssueTrackerError> {
+    send_and_read_capped_with_limit(request, MAX_RESPONSE_BODY_BYTES).await
+}
+
+/// [`send_and_read_capped`] parameterised by an explicit byte limit instead
+/// of the fixed [`MAX_RESPONSE_BODY_BYTES`] constant. `pub(crate)` so this
+/// crate's own tests can exercise the streaming-cap behaviour against a
+/// local test double with a small limit (fast, deterministic tests) without
+/// needing to actually transfer a multi-megabyte body; [`send_and_read_capped`]
+/// is the only limit every real adapter call site uses.
+pub(crate) async fn send_and_read_capped_with_limit(
+    request: reqwest::RequestBuilder,
+    limit: u64,
+) -> Result<CappedResponse, IssueTrackerError> {
+    // Intentionally incomplete (TDD RED): this buffers the entire body via
+    // `Response::bytes` before any size check could occur, which is exactly
+    // the behaviour §6 point 5 forbids ("enforced while streaming the body,
+    // not after buffering it fully"). GREEN must read the body incrementally
+    // via `Response::chunk`, comparing the accumulated length against
+    // `limit` after every chunk and aborting (returning
+    // `IssueTrackerError::RequestFailed`) as soon as it is exceeded, without
+    // waiting for the server to finish sending.
+    let _ = limit;
+    let response = request
+        .send()
+        .await
+        .map_err(|err| IssueTrackerError::RequestFailed(err.to_string()))?;
+    let status = response.status();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|err| IssueTrackerError::RequestFailed(err.to_string()))?
+        .to_vec();
+    Ok(CappedResponse { status, body })
+}
+
+/// Defence-in-depth redirect-target re-validation (§6 point 6 / tasks.md
+/// 5.4): re-applies the https-only and post-DNS-resolution IP-blocking
+/// checks to a redirect `Location` header value, `location`, using
+/// `resolver` to perform the lookup.
+///
+/// This is expected to be dead code in the normal request flow — every
+/// client [`build_hardened_client`]/[`build_github_exempt_client`] produce
+/// is built with `redirect::Policy::none()`, so `reqwest` never follows a
+/// redirect for this crate to begin with — but is exercised directly by its
+/// own tests regardless, per tasks.md 5.4's explicit framing of this path as
+/// "spec-anticipated," not speculative: the single unlikely case this guards
+/// is a future `reqwest` version, intermediary proxy, or misconfiguration
+/// that causes a redirect to be followed despite the policy.
+pub async fn revalidate_redirect_target<R>(
+    location: &str,
+    resolver: &R,
+) -> Result<(), IssueTrackerError>
+where
+    R: reqwest::dns::Resolve,
+{
+    // Intentionally incomplete (TDD RED): this currently approves every
+    // redirect target unconditionally. GREEN must parse `location`, reject
+    // it with `IssueTrackerError::RequestFailed` if its scheme is not
+    // `https`, resolve its host via `resolver`, and reject it if every
+    // resolved address is blocked per `is_blocked_address`.
+    let _ = (location, resolver);
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "http_tests.rs"]
+mod tests;

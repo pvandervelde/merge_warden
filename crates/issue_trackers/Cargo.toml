@@ -8,8 +8,33 @@ version.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+# Hardened outbound HTTP client for the four non-GitHub adapters (Task 9) and
+# partially the GitHub adapter (Task 7, points 2/4/5 only) — see
+# `src/http.rs` (Task 5.0, issue-tracker.md §6).
+#
+# `default-features = false` cannot be overridden here: the workspace-level
+# `reqwest` entry (root `Cargo.toml`) declares no table (bare version
+# string), which fixes `default-features = true` for every member — Cargo
+# only allows a member to override a workspace dependency's
+# `default-features` under the (not-yet-adopted-by-this-workspace) edition
+# 2024 / newer-Cargo rules. Deliberately using `reqwest`'s default feature
+# set (which includes a TLS backend — needed for `https_only` and for any
+# adapter to actually reach an `https://` tracker at all) rather than fighting
+# that constraint; no other crate in this workspace pins a non-default
+# `reqwest` feature set today either.
+reqwest = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+# Real (non-dev) dependency as of Task 5.0: `http.rs`'s default DNS resolver
+# (`SystemResolver`, wrapped by `HardenedResolver`) performs OS-level lookups
+# via `tokio::net::lookup_host` ("net" feature) — `reqwest`'s own built-in
+# resolver (`gai::GaiResolver`) is a private implementation detail of the
+# `reqwest` crate and cannot be named/wrapped from outside it. "time" backs
+# the explicit outer `tokio::time::timeout` wrapped around the
+# response-streaming loop as defense-in-depth (belt-and-braces alongside
+# `ClientBuilder::timeout`). `dev-dependencies` below still pulls `full` for
+# the test-only raw-socket double and `#[tokio::test]`.
+tokio = { workspace = true, features = ["net", "time"] }
 
 [dev-dependencies]
 proptest = "=1.12.0"

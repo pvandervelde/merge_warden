@@ -25,6 +25,7 @@
 use async_trait::async_trait;
 
 pub mod config;
+pub mod http;
 
 pub use config::{TrackerConfig, TrackerKind, TrackerProfile};
 

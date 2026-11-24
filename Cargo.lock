@@ -2888,6 +2888,7 @@ version = "0.7.4"
 dependencies = [
  "async-trait",
  "proptest",
+ "reqwest 0.13.5",
  "serde",
  "thiserror 2.0.21",
  "tokio",
