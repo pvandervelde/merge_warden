@@ -63,7 +63,12 @@
 //! suite can inject a deterministic fake resolver instead of performing real
 //! DNS lookups (see `http_tests.rs`).
 
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::{config::TrackerProfile, IssueTrackerError};
 
@@ -112,12 +117,46 @@ pub struct CappedResponse {
 /// real network call or DNS lookup for any case; [`HardenedResolver`] is the
 /// only production call site.
 pub fn is_blocked_address(addr: IpAddr) -> bool {
-    // Intentionally incomplete (TDD RED): see http_tests.rs for the full
-    // per-range adversarial and property-based suite this stub must satisfy
-    // once implemented. Implementing this correctly, including the IPv6
-    // ranges and every boundary, is GREEN's job.
-    let _ = addr;
-    false
+    match addr {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            // `::ffff:a.b.c.d` — not in the literal §6 point-3 range list,
+            // but a well-known bypass technique for an IP-range check that
+            // only inspects the "native" address family: unwrap to the
+            // carried IPv4 address and apply the same IPv4 ranges to it.
+            Some(mapped) => is_blocked_ipv4(mapped),
+            None => is_blocked_ipv6(v6),
+        },
+    }
+}
+
+/// `is_blocked_address`'s IPv4 half: loopback (`127.0.0.0/8`), link-local
+/// (`169.254.0.0/16`, which covers the `169.254.169.254` cloud-metadata
+/// address), and the three RFC 1918 private-use ranges (`10.0.0.0/8`,
+/// `172.16.0.0/12`, `192.168.0.0/16`). Delegates to `std::net::Ipv4Addr`'s
+/// own `is_loopback`/`is_link_local`/`is_private` predicates rather than
+/// re-deriving the exact same octet-range arithmetic by hand, so this
+/// function cannot silently drift from the standard library's own,
+/// well-tested definition of each range.
+fn is_blocked_ipv4(addr: Ipv4Addr) -> bool {
+    addr.is_loopback() || addr.is_link_local() || addr.is_private()
+}
+
+/// `is_blocked_address`'s IPv6 half: loopback (`::1`), link-local
+/// (`fe80::/10`), and unique-local (`fc00::/7`). Checked directly against
+/// the first 16-bit segment's numeric range (rather than via a
+/// `to_ipv4_mapped`-style std helper, since std does not expose an
+/// `is_unique_local`/`is_unicast_link_local` pair with exactly these
+/// semantics on stable `Ipv6Addr` in every targeted toolchain) — the ranges
+/// are each expressed as an inclusive bound on `segments()[0]` alone,
+/// matching the property tests, which likewise constrain only the first
+/// segment and leave the remaining seven fully arbitrary.
+fn is_blocked_ipv6(addr: Ipv6Addr) -> bool {
+    if addr == Ipv6Addr::LOCALHOST {
+        return true;
+    }
+    let first = addr.segments()[0];
+    (0xfe80..=0xfebf).contains(&first) || (0xfc00..=0xfdff).contains(&first)
 }
 
 /// The default inner resolver [`HardenedResolver::new`] wraps in production:
@@ -194,6 +233,21 @@ impl<R> HardenedResolver<R> {
     }
 }
 
+/// The error [`HardenedResolver::resolve`] produces when every address its
+/// inner resolver returned for a given name was blocked by
+/// [`is_blocked_address`] — surfaced to `reqwest` as a resolution failure
+/// (never a panic, never a silent empty-but-successful resolution).
+#[derive(Debug)]
+struct AllResolvedAddressesBlockedError;
+
+impl fmt::Display for AllResolvedAddressesBlockedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("every DNS-resolved address for this host is blocked (loopback/link-local/private/cloud-metadata)")
+    }
+}
+
+impl std::error::Error for AllResolvedAddressesBlockedError {}
+
 impl<R> reqwest::dns::Resolve for HardenedResolver<R>
 where
     R: reqwest::dns::Resolve + Clone + 'static,
@@ -201,13 +255,20 @@ where
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let inner = self.inner.clone();
         Box::pin(async move {
-            // Intentionally incomplete (TDD RED): this currently forwards
-            // every resolved address unfiltered. GREEN must filter the
-            // returned `Addrs` through `is_blocked_address`, failing the
-            // resolution (returning `Err`) when every resolved address for
-            // `name` is blocked, rather than silently dropping just the
-            // blocked ones and succeeding with an empty set.
-            inner.resolve(name).await
+            // Re-runs on every single call (no caching of a prior
+            // resolution's verdict) — this is the actual DNS-rebinding
+            // defense: the same hostname can resolve differently on
+            // different calls, and every resolution must be checked afresh.
+            let addrs = inner.resolve(name).await?;
+            let filtered: Vec<SocketAddr> = addrs
+                .filter(|addr| !is_blocked_address(addr.ip()))
+                .collect();
+            if filtered.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> =
+                    Box::new(AllResolvedAddressesBlockedError);
+                return Err(err);
+            }
+            Ok(Box::new(filtered.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
@@ -263,15 +324,14 @@ pub(crate) fn build_client_with_hardening(
     https_only: bool,
     timeout: Duration,
 ) -> Result<reqwest::Client, IssueTrackerError> {
-    // Intentionally incomplete (TDD RED): none of `resolver`, `https_only`,
-    // or `timeout` are wired into the builder yet, and redirect-following is
-    // not yet disabled. See http_tests.rs for the full adversarial suite
-    // this stub is not yet expected to satisfy — GREEN must call
-    // `.redirect(reqwest::redirect::Policy::none())`, `.timeout(timeout)`,
-    // `.https_only(https_only)` unconditionally, and, when `resolver` is
-    // `Some(_)`, `.dns_resolver(resolver)` on the builder below.
-    let _ = (resolver, https_only, timeout);
-    reqwest::Client::builder().build().map_err(|err| {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .https_only(https_only);
+    if let Some(resolver) = resolver {
+        builder = builder.dns_resolver(resolver);
+    }
+    builder.build().map_err(|err| {
         IssueTrackerError::InvalidConfiguration(format!(
             "failed to construct hardened HTTP client: {err}"
         ))
@@ -298,25 +358,24 @@ pub(crate) async fn send_and_read_capped_with_limit(
     request: reqwest::RequestBuilder,
     limit: u64,
 ) -> Result<CappedResponse, IssueTrackerError> {
-    // Intentionally incomplete (TDD RED): this buffers the entire body via
-    // `Response::bytes` before any size check could occur, which is exactly
-    // the behaviour §6 point 5 forbids ("enforced while streaming the body,
-    // not after buffering it fully"). GREEN must read the body incrementally
-    // via `Response::chunk`, comparing the accumulated length against
-    // `limit` after every chunk and aborting (returning
-    // `IssueTrackerError::RequestFailed`) as soon as it is exceeded, without
-    // waiting for the server to finish sending.
-    let _ = limit;
-    let response = request
+    let mut response = request
         .send()
         .await
         .map_err(|err| IssueTrackerError::RequestFailed(err.to_string()))?;
     let status = response.status();
-    let body = response
-        .bytes()
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
         .map_err(|err| IssueTrackerError::RequestFailed(err.to_string()))?
-        .to_vec();
+    {
+        body.extend_from_slice(&chunk);
+        if body.len() as u64 > limit {
+            return Err(IssueTrackerError::RequestFailed(format!(
+                "response body exceeded the {limit}-byte cap"
+            )));
+        }
+    }
     Ok(CappedResponse { status, body })
 }
 
@@ -340,12 +399,46 @@ pub async fn revalidate_redirect_target<R>(
 where
     R: reqwest::dns::Resolve,
 {
-    // Intentionally incomplete (TDD RED): this currently approves every
-    // redirect target unconditionally. GREEN must parse `location`, reject
-    // it with `IssueTrackerError::RequestFailed` if its scheme is not
-    // `https`, resolve its host via `resolver`, and reject it if every
-    // resolved address is blocked per `is_blocked_address`.
-    let _ = (location, resolver);
+    let url = reqwest::Url::parse(location).map_err(|err| {
+        IssueTrackerError::InvalidConfiguration(format!(
+            "redirect target {location:?} is not a valid URL: {err}"
+        ))
+    })?;
+
+    if url.scheme() != "https" {
+        return Err(IssueTrackerError::RequestFailed(format!(
+            "redirect target {location:?} must use https, got scheme {:?}",
+            url.scheme()
+        )));
+    }
+
+    let host = url.host_str().ok_or_else(|| {
+        IssueTrackerError::InvalidConfiguration(format!("redirect target {location:?} has no host"))
+    })?;
+
+    let name: reqwest::dns::Name = host.parse().map_err(|_| {
+        IssueTrackerError::InvalidConfiguration(format!(
+            "redirect target host {host:?} is not a valid DNS name"
+        ))
+    })?;
+
+    let addrs: Vec<SocketAddr> = resolver
+        .resolve(name)
+        .await
+        .map_err(|err| {
+            IssueTrackerError::RequestFailed(format!(
+                "failed to resolve redirect target host {host:?}: {err}"
+            ))
+        })?
+        .collect();
+
+    if addrs.iter().all(|addr| is_blocked_address(addr.ip())) {
+        return Err(IssueTrackerError::RequestFailed(format!(
+            "redirect target host {host:?} resolved only to blocked (loopback/link-local/private/\
+             cloud-metadata) addresses"
+        )));
+    }
+
     Ok(())
 }
 
