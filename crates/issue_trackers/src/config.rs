@@ -262,6 +262,29 @@ pub enum TrackerConfig {
     },
 }
 
+impl TrackerConfig {
+    /// The tracker kind this selection resolves to.
+    ///
+    /// [`TrackerConfig::GitHub`] and [`TrackerConfig::GitHubRepository`] both
+    /// resolve to [`TrackerKind::GitHub`] — they are two ways of addressing
+    /// the same tracker (the PR's own repository vs. another repository
+    /// reachable via the same GitHub App installation credential), not two
+    /// different trackers. Added symmetrically with [`TrackerProfile::kind`]
+    /// so config-resolution code (`merge_warden_core::config`) can compare a
+    /// `TrackerConfig`'s resolved kind against a named `TrackerProfile`'s
+    /// kind without either crate re-deriving the mapping independently.
+    pub fn kind(&self) -> TrackerKind {
+        match self {
+            TrackerConfig::GitHub => TrackerKind::GitHub,
+            TrackerConfig::GitHubRepository { .. } => TrackerKind::GitHub,
+            TrackerConfig::AzureDevOps { .. } => TrackerKind::AzureDevOps,
+            TrackerConfig::Jira { .. } => TrackerKind::Jira,
+            TrackerConfig::GitLab { .. } => TrackerKind::GitLab,
+            TrackerConfig::Linear { .. } => TrackerKind::Linear,
+        }
+    }
+}
+
 /// Which permitted-character table a project-scoping identifier must be
 /// checked against before [`validate_scoping_identifier`] allows it
 /// through. See §3.5 of the issue-tracker interface specification.

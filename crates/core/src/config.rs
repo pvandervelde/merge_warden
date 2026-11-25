@@ -2064,17 +2064,16 @@ impl WorkItemPolicyConfig {
     ///
     /// See `docs/spec/interfaces/policy-engine.md` §2.2 and
     /// `docs/spec/interfaces/core-config-validation.md` ("Merge rules") for the full contract.
-    ///
-    /// # Implementation status (Task 6, RED)
-    /// `verify_exists` and `tracker` are currently passed through from `base`
-    /// unconditionally, ignoring `over` — a deliberate placeholder so the
-    /// adversarial merge tests in `config_tests.rs` fail meaningfully until
-    /// Task 6.3 implements the rules documented above.
     pub(crate) fn merge(base: &Self, over: &Self) -> Self {
         let pattern = if !over.pattern.is_empty() && over.pattern != WORK_ITEM_REGEX {
             over.pattern.clone()
         } else {
             base.pattern.clone()
+        };
+        let tracker = if over.tracker != issue_trackers::TrackerConfig::default() {
+            over.tracker.clone()
+        } else {
+            base.tracker.clone()
         };
         Self {
             required: base.required || over.required,
@@ -2083,8 +2082,8 @@ impl WorkItemPolicyConfig {
                 .label_if_missing
                 .clone()
                 .or_else(|| base.label_if_missing.clone()),
-            verify_exists: base.verify_exists,
-            tracker: base.tracker.clone(),
+            verify_exists: base.verify_exists || over.verify_exists,
+            tracker,
         }
     }
 }
@@ -2984,7 +2983,7 @@ pub fn validate_repository_scope_patterns(
 ///   "jira"` naming a profile defined with `kind = "azure_devops"`);
 /// - any project-scoping identifier carried by `work_item.tracker`
 ///   (`organization`/`project`, `project_key`, `project_path`, or
-///   `team_key`) fails [`issue_trackers::validate_scoping_identifier`]'s
+///   `team_key`) fails [`issue_trackers::config::validate_scoping_identifier`]'s
 ///   charset/structure checks;
 /// - `work_item.tracker` resolves to a kind other than `GitHub` and
 ///   `work_item.pattern` is still exactly the built-in [`WORK_ITEM_REGEX`]
@@ -2998,10 +2997,6 @@ pub fn validate_repository_scope_patterns(
 /// Tracker/Profile Resolution and Pattern Alignment") and
 /// `docs/spec/interfaces/issue-tracker.md` §3.7.
 ///
-/// # Implementation status (Task 6, RED)
-/// Stubbed to always return `Ok(())`, pending the real resolution and
-/// alignment checks described above (Task 6.4/6.5, GREEN phase).
-///
 /// `#[allow(dead_code)]`: not yet called from any production call site —
 /// wiring this into [`resolve_pull_request_config`]'s post-merge step is
 /// Task 6.9, out of scope for Task 6.0. Exercised directly by the unit
@@ -3011,7 +3006,119 @@ pub(crate) fn validate_tracker_configuration(
     work_item: &WorkItemPolicyConfig,
     tracker_profiles: &HashMap<String, issue_trackers::TrackerProfile>,
 ) -> Result<(), issue_trackers::IssueTrackerError> {
-    let _ = (work_item, tracker_profiles);
+    use issue_trackers::config::ScopingCharset;
+    use issue_trackers::{TrackerConfig, TrackerKind};
+
+    let kind = work_item.tracker.kind();
+
+    // `GitHub`/`GitHubRepository` both resolve to `TrackerKind::GitHub`:
+    // no operator-defined profile to look up, no project-scoping
+    // identifier to validate, and compatible with the built-in default
+    // pattern by construction. Exempt from every check below.
+    if kind == TrackerKind::GitHub {
+        return Ok(());
+    }
+
+    match &work_item.tracker {
+        TrackerConfig::GitHub | TrackerConfig::GitHubRepository { .. } => {
+            // Unreachable: already handled by the `kind == TrackerKind::GitHub`
+            // early return above.
+        }
+        TrackerConfig::AzureDevOps {
+            profile,
+            organization,
+            project,
+        } => {
+            validate_profile_kind(profile, kind, tracker_profiles)?;
+            issue_trackers::config::validate_scoping_identifier(
+                "organization",
+                organization,
+                ScopingCharset::AlphanumericDashUnderscoreDot,
+            )?;
+            issue_trackers::config::validate_scoping_identifier(
+                "project",
+                project,
+                ScopingCharset::AlphanumericDashUnderscoreDot,
+            )?;
+        }
+        TrackerConfig::Jira {
+            profile,
+            project_key,
+        } => {
+            validate_profile_kind(profile, kind, tracker_profiles)?;
+            issue_trackers::config::validate_scoping_identifier(
+                "project_key",
+                project_key,
+                ScopingCharset::AlphanumericDashUnderscore,
+            )?;
+        }
+        TrackerConfig::GitLab {
+            profile,
+            project_path,
+        } => {
+            validate_profile_kind(profile, kind, tracker_profiles)?;
+            issue_trackers::config::validate_scoping_identifier(
+                "project_path",
+                project_path,
+                ScopingCharset::PathSegments,
+            )?;
+        }
+        TrackerConfig::Linear { profile, team_key } => {
+            validate_profile_kind(profile, kind, tracker_profiles)?;
+            issue_trackers::config::validate_scoping_identifier(
+                "team_key",
+                team_key,
+                ScopingCharset::AlphanumericDashUnderscore,
+            )?;
+        }
+    }
+
+    // Tracker/pattern alignment: a non-GitHub tracker left at the
+    // GitHub-shaped built-in default pattern is almost certainly an
+    // oversight — the configured pattern can never match the referenced
+    // tracker's real work-item ID format.
+    if work_item.pattern == WORK_ITEM_REGEX {
+        return Err(issue_trackers::IssueTrackerError::InvalidConfiguration(
+            format!(
+                "tracker is set to {kind:?} but work_item_reference_pattern was left \
+                 at its GitHub-shaped default; configure a pattern that matches this \
+                 tracker's own work-item reference format"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Looks up `profile_name` in `tracker_profiles` and confirms its
+/// [`issue_trackers::TrackerProfile::kind`] matches `expected_kind`.
+///
+/// Shared by every non-`GitHub` [`issue_trackers::TrackerConfig`] variant
+/// handled in [`validate_tracker_configuration`] — factored out so the
+/// "unknown profile" / "profile kind mismatch" error messages are produced
+/// identically regardless of which tracker variant is being validated.
+fn validate_profile_kind(
+    profile_name: &str,
+    expected_kind: issue_trackers::TrackerKind,
+    tracker_profiles: &HashMap<String, issue_trackers::TrackerProfile>,
+) -> Result<(), issue_trackers::IssueTrackerError> {
+    let profile = tracker_profiles.get(profile_name).ok_or_else(|| {
+        issue_trackers::IssueTrackerError::InvalidConfiguration(format!(
+            "unknown tracker profile {profile_name:?}: no entry with this name exists in \
+             tracker_profiles"
+        ))
+    })?;
+
+    let actual_kind = profile.kind();
+    if actual_kind != expected_kind {
+        return Err(issue_trackers::IssueTrackerError::InvalidConfiguration(
+            format!(
+                "tracker profile {profile_name:?} is kind {actual_kind:?}, but the work \
+                 item tracker expects kind {expected_kind:?}"
+            ),
+        ));
+    }
+
     Ok(())
 }
 
@@ -3032,13 +3139,15 @@ pub(crate) fn validate_tracker_configuration(
 /// non-`https://` `base_url`). Reuses that method's own HTTPS-only check
 /// rather than re-implementing it.
 ///
-/// # Implementation status (Task 6, RED)
-/// Stubbed to always return `Ok(())`, pending the real per-entry loop
-/// (Task 6.7, GREEN phase).
 pub fn validate_tracker_profiles_https_only(
     tracker_profiles: &HashMap<String, issue_trackers::TrackerProfile>,
 ) -> Result<(), ConfigLoadError> {
-    let _ = tracker_profiles;
+    for (name, profile) in tracker_profiles {
+        profile.validate().map_err(|e| {
+            ConfigLoadError::InvalidTrackerProfile(format!("profile {name:?}: {e}"))
+        })?;
+    }
+
     Ok(())
 }
 

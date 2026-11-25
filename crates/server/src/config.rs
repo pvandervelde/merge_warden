@@ -7,7 +7,10 @@ use std::{fmt, path::PathBuf};
 mod tests;
 
 use merge_warden_core::{
-    config::{validate_pattern, validate_repository_scope_patterns, ApplicationDefaults},
+    config::{
+        validate_pattern, validate_repository_scope_patterns, validate_tracker_profiles_https_only,
+        ApplicationDefaults,
+    },
     errors::ConfigLoadError,
 };
 
@@ -314,6 +317,19 @@ pub fn load_config() -> Result<ServerConfig, ServerError> {
         .map_err(|e| ServerError::ConfigError(format!("Invalid default_title_pattern: {}", e)))?;
     validate_pattern(&application_defaults.default_work_item_pattern).map_err(|e| {
         ServerError::ConfigError(format!("Invalid default_work_item_pattern: {}", e))
+    })?;
+
+    // --- Tracker profile validation (Task 6.7) ---
+    // Fail fast at startup rather than letting a malformed operator-defined
+    // tracker profile (e.g. a non-`https://` `base_url`) surface only once a
+    // pull request referencing that tracker is evaluated.
+    validate_tracker_profiles_https_only(&application_defaults.tracker_profiles).map_err(|e| {
+        match e {
+            ConfigLoadError::InvalidTrackerProfile(p) => {
+                ServerError::ConfigError(format!("Invalid tracker profile: {}", p))
+            }
+            other => ServerError::ConfigError(other.to_string()),
+        }
     })?;
 
     // --- Queue config (only in queue mode) ---
