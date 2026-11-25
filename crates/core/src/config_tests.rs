@@ -190,6 +190,7 @@ fn test_custom_regex_patterns_are_used() {
                     required: true,
                     pattern: String::from(r"CUSTOM-\d+"),
                     label_if_missing: Some("custom-missing".to_string()),
+                    ..Default::default()
                 },
                 size_policies: PrSizeCheckConfig::default(),
                 ..Default::default()
@@ -551,6 +552,7 @@ fn test_merge_warden_config_to_validation_config_conventional_commits_and_work_i
                     required: true,
                     pattern: WORK_ITEM_REGEX.to_string(),
                     label_if_missing: Some(MISSING_WORK_ITEM_LABEL.to_string()),
+                    ..Default::default()
                 },
                 size_policies: PrSizeCheckConfig::default(),
                 ..Default::default()
@@ -588,6 +590,7 @@ fn test_merge_warden_config_to_validation_config_non_conventional_commits() {
                     required: false,
                     pattern: "".to_string(),
                     label_if_missing: None,
+                    ..Default::default()
                 },
                 size_policies: PrSizeCheckConfig::default(),
                 ..Default::default()
@@ -849,6 +852,7 @@ fn test_application_defaults_bypass_rules_serialization() {
         org_policy_source: None,
         repository_scope: None,
         broken_repo_config_behaviour: BrokenRepoConfigBehaviour::default(),
+        tracker_profiles: std::collections::HashMap::new(),
     };
 
     let serialized =
@@ -3484,11 +3488,13 @@ fn work_item_merge_pattern_over_non_default_wins() {
         required: false,
         pattern: "old-wi-pattern".to_string(),
         label_if_missing: None,
+        ..Default::default()
     };
     let over = WorkItemPolicyConfig {
         required: false,
         pattern: "GH-\\d+".to_string(),
         label_if_missing: None,
+        ..Default::default()
     };
 
     let result = WorkItemPolicyConfig::merge(&base, &over);
@@ -3503,11 +3509,13 @@ fn work_item_merge_pattern_over_empty_keeps_base() {
         required: false,
         pattern: "base-wi-pattern".to_string(),
         label_if_missing: None,
+        ..Default::default()
     };
     let over = WorkItemPolicyConfig {
         required: false,
         pattern: String::new(),
         label_if_missing: None,
+        ..Default::default()
     };
 
     let result = WorkItemPolicyConfig::merge(&base, &over);
@@ -3522,11 +3530,13 @@ fn work_item_merge_pattern_over_default_keeps_base() {
         required: false,
         pattern: "custom-wi-base".to_string(),
         label_if_missing: None,
+        ..Default::default()
     };
     let over = WorkItemPolicyConfig {
         required: false,
         pattern: WORK_ITEM_REGEX.to_string(),
         label_if_missing: None,
+        ..Default::default()
     };
 
     let result = WorkItemPolicyConfig::merge(&base, &over);
@@ -3541,11 +3551,13 @@ fn work_item_merge_label_over_some_wins() {
         required: false,
         pattern: WORK_ITEM_REGEX.to_string(),
         label_if_missing: Some("base-wi-label".to_string()),
+        ..Default::default()
     };
     let over = WorkItemPolicyConfig {
         required: false,
         pattern: WORK_ITEM_REGEX.to_string(),
         label_if_missing: Some("over-wi-label".to_string()),
+        ..Default::default()
     };
 
     let result = WorkItemPolicyConfig::merge(&base, &over);
@@ -3560,11 +3572,13 @@ fn work_item_merge_label_over_none_keeps_base() {
         required: false,
         pattern: WORK_ITEM_REGEX.to_string(),
         label_if_missing: Some("base-wi-label".to_string()),
+        ..Default::default()
     };
     let over = WorkItemPolicyConfig {
         required: false,
         pattern: WORK_ITEM_REGEX.to_string(),
         label_if_missing: None,
+        ..Default::default()
     };
 
     let result = WorkItemPolicyConfig::merge(&base, &over);
@@ -4753,6 +4767,7 @@ fn policy_set_from_repo_config_work_item_mapped() {
                     required: true,
                     pattern: "GH-\\d+".to_string(),
                     label_if_missing: Some("missing-wi".to_string()),
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -10924,4 +10939,862 @@ pattern = "^feat:"
         .unwrap()
         .expect("a valid pattern must not cause org policy loading to fail");
     assert_eq!(policy.enforced.title.pattern, "^feat:");
+}
+
+// ===========================================================================
+// Task 6.0 — `WorkItemPolicyConfig`/`ApplicationDefaults` tracker extensions
+// (`verify_exists`, `tracker`, `tracker_profiles`), merge rules, and
+// post-merge profile-resolution / tracker-pattern-alignment validation.
+//
+// RED test suite (TDD): see `docs/spec/interfaces/core-config-validation.md`
+// ("Work Item Verification Additions") for the full contract and
+// `docs/spec/interfaces/issue-tracker.md` §3/§3.7 for `TrackerConfig`/
+// `TrackerProfile`/`validate_scoping_identifier`.
+//
+// Two production stubs are deliberately wrong until Task 6.3/6.4/6.5/6.7
+// (GREEN) land:
+// - `WorkItemPolicyConfig::merge` currently passes `verify_exists`/`tracker`
+//   through from `base` unconditionally, ignoring `over`.
+// - `validate_tracker_configuration` and `validate_tracker_profiles_https_only`
+//   are stubbed to always return `Ok(())`.
+// Every test below is expected to fail meaningfully against those stubs.
+// ===========================================================================
+
+use crate::issue_tracking::{IssueTrackerError, TrackerConfig, TrackerProfile};
+
+// ── Test helpers ────────────────────────────────────────────────────────────
+
+fn jira_profile(base_url: &str) -> TrackerProfile {
+    TrackerProfile::Jira {
+        base_url: base_url.to_string(),
+        auth_token_env: "JIRA_TOKEN".to_string(),
+    }
+}
+
+fn azure_devops_profile(base_url: &str) -> TrackerProfile {
+    TrackerProfile::AzureDevOps {
+        base_url: base_url.to_string(),
+        auth_token_env: "AZDO_TOKEN".to_string(),
+    }
+}
+
+fn gitlab_profile(base_url: &str) -> TrackerProfile {
+    TrackerProfile::GitLab {
+        base_url: base_url.to_string(),
+        auth_token_env: "GITLAB_TOKEN".to_string(),
+    }
+}
+
+fn linear_profile() -> TrackerProfile {
+    TrackerProfile::Linear {
+        auth_token_env: "LINEAR_TOKEN".to_string(),
+    }
+}
+
+/// Builds a `HashMap<String, TrackerProfile>` from a short list of
+/// `(name, profile)` pairs — reduces boilerplate across the
+/// `validate_tracker_configuration`/`validate_tracker_profiles_https_only`
+/// test bodies below.
+fn profile_map(
+    entries: Vec<(&str, TrackerProfile)>,
+) -> std::collections::HashMap<String, TrackerProfile> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+}
+
+/// Builds a `WorkItemPolicyConfig` with an explicit `tracker` and `pattern`,
+/// leaving `required`/`verify_exists`/`label_if_missing` at their defaults.
+fn work_item_with_tracker(tracker: TrackerConfig, pattern: &str) -> WorkItemPolicyConfig {
+    WorkItemPolicyConfig {
+        pattern: pattern.to_string(),
+        tracker,
+        ..Default::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 — `WorkItemPolicyConfig` defaults and TOML round-trips
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_work_item_policy_config_default_verify_exists_is_false() {
+    assert!(!WorkItemPolicyConfig::default().verify_exists);
+}
+
+#[test]
+fn test_work_item_policy_config_default_tracker_is_github() {
+    assert_eq!(
+        WorkItemPolicyConfig::default().tracker,
+        TrackerConfig::GitHub
+    );
+}
+
+#[test]
+fn test_work_item_policy_config_toml_round_trip_verify_exists_without_tracker_table() {
+    // No `[tracker]` subtable present at all — `tracker` must fall back to
+    // its `#[serde(default)]`, `TrackerConfig::GitHub`.
+    let parsed: WorkItemPolicyConfig = toml::from_str("verify_exists = true\n").unwrap();
+    assert!(parsed.verify_exists);
+    assert_eq!(parsed.tracker, TrackerConfig::GitHub);
+}
+
+#[test]
+fn test_work_item_policy_config_toml_round_trip_verify_exists_with_tracker_table() {
+    let toml_str = r#"
+verify_exists = true
+
+[tracker]
+kind = "jira"
+profile = "jira_prod"
+project_key = "ABC"
+"#;
+    let parsed: WorkItemPolicyConfig = toml::from_str(toml_str).unwrap();
+    assert!(parsed.verify_exists);
+    assert_eq!(
+        parsed.tracker,
+        TrackerConfig::Jira {
+            profile: "jira_prod".to_string(),
+            project_key: "ABC".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_tracker_config_toml_round_trips_for_every_variant() {
+    // Stub-killer: a coder who only wires up (e.g.) the `jira` variant would
+    // pass a single-variant test but fail this one.
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+    struct Wrapper {
+        tracker: TrackerConfig,
+    }
+
+    let variants = vec![
+        TrackerConfig::GitHub,
+        TrackerConfig::GitHubRepository {
+            owner: "acme".to_string(),
+            repo: "widgets".to_string(),
+        },
+        TrackerConfig::AzureDevOps {
+            profile: "azdo_prod".to_string(),
+            organization: "acme-org".to_string(),
+            project: "widgets".to_string(),
+        },
+        TrackerConfig::Jira {
+            profile: "jira_prod".to_string(),
+            project_key: "WID".to_string(),
+        },
+        TrackerConfig::GitLab {
+            profile: "gitlab_prod".to_string(),
+            project_path: "acme/widgets".to_string(),
+        },
+        TrackerConfig::Linear {
+            profile: "linear_prod".to_string(),
+            team_key: "WID".to_string(),
+        },
+    ];
+
+    for variant in variants {
+        let wrapper = Wrapper {
+            tracker: variant.clone(),
+        };
+        let serialized = toml::to_string(&wrapper).unwrap();
+        let parsed: Wrapper = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed, wrapper, "round trip failed for {:?}", variant);
+    }
+}
+
+#[test]
+fn test_application_defaults_default_tracker_profiles_is_empty() {
+    assert!(ApplicationDefaults::default().tracker_profiles.is_empty());
+}
+
+#[test]
+fn test_application_defaults_tracker_profiles_toml_round_trip_azure_devops() {
+    let toml_str = r#"
+[tracker_profiles.azdo_prod]
+kind = "azure_devops"
+base_url = "https://dev.azure.com/acme"
+auth_token_env = "AZDO_TOKEN"
+"#;
+    let app: ApplicationDefaults = toml::from_str(toml_str).unwrap();
+    assert_eq!(
+        app.tracker_profiles.get("azdo_prod"),
+        Some(&azure_devops_profile("https://dev.azure.com/acme"))
+    );
+}
+
+#[test]
+fn test_application_defaults_tracker_profiles_toml_round_trip_jira() {
+    let toml_str = r#"
+[tracker_profiles.jira_prod]
+kind = "jira"
+base_url = "https://jira.example.com"
+auth_token_env = "JIRA_TOKEN"
+"#;
+    let app: ApplicationDefaults = toml::from_str(toml_str).unwrap();
+    assert_eq!(
+        app.tracker_profiles.get("jira_prod"),
+        Some(&jira_profile("https://jira.example.com"))
+    );
+}
+
+#[test]
+fn test_application_defaults_tracker_profiles_toml_round_trip_gitlab() {
+    let toml_str = r#"
+[tracker_profiles.gitlab_prod]
+kind = "gitlab"
+base_url = "https://gitlab.example.com"
+auth_token_env = "GITLAB_TOKEN"
+"#;
+    let app: ApplicationDefaults = toml::from_str(toml_str).unwrap();
+    assert_eq!(
+        app.tracker_profiles.get("gitlab_prod"),
+        Some(&gitlab_profile("https://gitlab.example.com"))
+    );
+}
+
+#[test]
+fn test_application_defaults_tracker_profiles_toml_round_trip_linear() {
+    let toml_str = r#"
+[tracker_profiles.linear_prod]
+kind = "linear"
+auth_token_env = "LINEAR_TOKEN"
+"#;
+    let app: ApplicationDefaults = toml::from_str(toml_str).unwrap();
+    assert_eq!(
+        app.tracker_profiles.get("linear_prod"),
+        Some(&linear_profile())
+    );
+}
+
+#[test]
+fn test_tracker_profile_toml_unknown_kind_is_rejected() {
+    let toml_str = r#"
+[tracker_profiles.bogus]
+kind = "bogus_tracker"
+base_url = "https://example.com"
+auth_token_env = "TOKEN"
+"#;
+    let result: Result<ApplicationDefaults, _> = toml::from_str(toml_str);
+    assert!(
+        result.is_err(),
+        "an unrecognised tracker profile kind must fail to deserialize"
+    );
+}
+
+#[test]
+fn test_max_work_item_references_per_event_is_twenty() {
+    assert_eq!(MAX_WORK_ITEM_REFERENCES_PER_EVENT, 20);
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 — `tracker_profiles` is operator-only: structural guarantee that a
+// repository or org policy file cannot set it (neither `PoliciesConfig` nor
+// `RepositoryProvidedConfig`/`OrgPolicySectionRaw` declares a field of this
+// name, and none of them carries `#[serde(deny_unknown_fields)]`, so an
+// attempt to set it there is silently dropped by serde's default
+// unknown-field tolerance — the same mechanism that already makes
+// `broken_repo_config_behaviour` un-settable at repo/org level).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_repository_provided_config_silently_ignores_tracker_profiles_key() {
+    let toml_str = r#"
+schemaVersion = 1
+
+[policies.tracker_profiles.sneaky]
+kind = "jira"
+base_url = "https://attacker.example.com"
+auth_token_env = "STOLEN_TOKEN"
+"#;
+    let parsed: RepositoryProvidedConfig = toml::from_str(toml_str)
+        .expect("an unknown tracker_profiles key must be silently ignored, not rejected");
+    assert_eq!(parsed.schema_version, 1);
+}
+
+#[test]
+fn test_org_policy_raw_silently_ignores_tracker_profiles_key() {
+    let toml_str = r#"
+schemaVersion = 1
+
+[defaults.policies.tracker_profiles.sneaky]
+kind = "jira"
+base_url = "https://attacker.example.com"
+auth_token_env = "STOLEN_TOKEN"
+
+[enforced]
+"#;
+    let parsed: OrgPolicyRaw = toml::from_str(toml_str).expect(
+        "an unknown tracker_profiles key in an org policy section must be silently ignored",
+    );
+    assert_eq!(parsed.schema_version, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 — `WorkItemPolicyConfig::merge` extensions (`verify_exists`, `tracker`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_work_item_merge_verify_exists_base_true_over_false_yields_true() {
+    let base = WorkItemPolicyConfig {
+        verify_exists: true,
+        ..Default::default()
+    };
+    let over = WorkItemPolicyConfig {
+        verify_exists: false,
+        ..Default::default()
+    };
+    assert!(WorkItemPolicyConfig::merge(&base, &over).verify_exists);
+}
+
+#[test]
+fn test_work_item_merge_verify_exists_base_false_over_true_yields_true() {
+    let base = WorkItemPolicyConfig {
+        verify_exists: false,
+        ..Default::default()
+    };
+    let over = WorkItemPolicyConfig {
+        verify_exists: true,
+        ..Default::default()
+    };
+    assert!(WorkItemPolicyConfig::merge(&base, &over).verify_exists);
+}
+
+#[test]
+fn test_work_item_merge_verify_exists_both_false_yields_false() {
+    let base = WorkItemPolicyConfig {
+        verify_exists: false,
+        ..Default::default()
+    };
+    let over = WorkItemPolicyConfig {
+        verify_exists: false,
+        ..Default::default()
+    };
+    assert!(!WorkItemPolicyConfig::merge(&base, &over).verify_exists);
+}
+
+#[test]
+fn test_work_item_merge_tracker_over_non_default_wins() {
+    let base = WorkItemPolicyConfig {
+        tracker: TrackerConfig::GitHub,
+        ..Default::default()
+    };
+    let over_tracker = TrackerConfig::Jira {
+        profile: "jira_prod".to_string(),
+        project_key: "ABC".to_string(),
+    };
+    let over = WorkItemPolicyConfig {
+        tracker: over_tracker.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        WorkItemPolicyConfig::merge(&base, &over).tracker,
+        over_tracker
+    );
+}
+
+#[test]
+fn test_work_item_merge_tracker_over_default_keeps_base() {
+    let base_tracker = TrackerConfig::Jira {
+        profile: "jira_prod".to_string(),
+        project_key: "ABC".to_string(),
+    };
+    let base = WorkItemPolicyConfig {
+        tracker: base_tracker.clone(),
+        ..Default::default()
+    };
+    let over = WorkItemPolicyConfig {
+        tracker: TrackerConfig::default(),
+        ..Default::default()
+    };
+    assert_eq!(
+        WorkItemPolicyConfig::merge(&base, &over).tracker,
+        base_tracker
+    );
+}
+
+#[test]
+fn test_work_item_merge_tracker_over_wins_even_when_base_is_also_non_default() {
+    // Stub-killer: a naive implementation might gate on
+    // `base.tracker == TrackerConfig::default()` instead of
+    // `over.tracker == TrackerConfig::default()` -- this test only passes
+    // if the latter (correct) condition is checked.
+    let base_tracker = TrackerConfig::GitHubRepository {
+        owner: "acme".to_string(),
+        repo: "legacy".to_string(),
+    };
+    let over_tracker = TrackerConfig::GitLab {
+        profile: "gitlab_prod".to_string(),
+        project_path: "acme/widgets".to_string(),
+    };
+    let base = WorkItemPolicyConfig {
+        tracker: base_tracker,
+        ..Default::default()
+    };
+    let over = WorkItemPolicyConfig {
+        tracker: over_tracker.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        WorkItemPolicyConfig::merge(&base, &over).tracker,
+        over_tracker
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 — `validate_tracker_configuration` (Task 6.4 profile/kind
+// resolution + Task 6.5 tracker/pattern alignment)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_validate_tracker_configuration_passes_for_default_github_tracker_with_empty_profiles() {
+    let work_item = WorkItemPolicyConfig::default(); // tracker = GitHub, pattern = WORK_ITEM_REGEX
+    let profiles = profile_map(vec![]);
+    assert!(validate_tracker_configuration(&work_item, &profiles).is_ok());
+}
+
+#[test]
+fn test_validate_tracker_configuration_passes_for_github_repository_without_any_profile() {
+    // `GitHubRepository` resolves to `TrackerKind::GitHub`, exactly like the
+    // default `GitHub` variant -- exempt from both profile lookup AND the
+    // tracker/pattern alignment check, even though `pattern` here is still
+    // the GitHub-shaped default.
+    let work_item = work_item_with_tracker(
+        TrackerConfig::GitHubRepository {
+            owner: "acme".to_string(),
+            repo: "widgets".to_string(),
+        },
+        WORK_ITEM_REGEX,
+    );
+    let profiles = profile_map(vec![]);
+    assert!(validate_tracker_configuration(&work_item, &profiles).is_ok());
+}
+
+#[test]
+fn test_validate_tracker_configuration_rejects_unknown_profile_name_for_jira() {
+    let work_item = work_item_with_tracker(
+        TrackerConfig::Jira {
+            profile: "does_not_exist".to_string(),
+            project_key: "ABC".to_string(),
+        },
+        r"JIRA-\d+",
+    );
+    let profiles = profile_map(vec![]);
+    let result = validate_tracker_configuration(&work_item, &profiles);
+    assert!(
+        matches!(&result, Err(IssueTrackerError::InvalidConfiguration(msg)) if msg.contains("does_not_exist")),
+        "expected an InvalidConfiguration error naming the unknown profile, got: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_validate_tracker_configuration_rejects_unknown_profile_name_for_azure_devops() {
+    let work_item = work_item_with_tracker(
+        TrackerConfig::AzureDevOps {
+            profile: "missing_profile".to_string(),
+            organization: "acme-org".to_string(),
+            project: "widgets".to_string(),
+        },
+        r"AB#\d+",
+    );
+    let profiles = profile_map(vec![]);
+    let result = validate_tracker_configuration(&work_item, &profiles);
+    assert!(
+        matches!(&result, Err(IssueTrackerError::InvalidConfiguration(msg)) if msg.contains("missing_profile")),
+        "expected an InvalidConfiguration error naming the unknown profile, got: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_validate_tracker_configuration_rejects_unknown_profile_name_for_gitlab() {
+    let work_item = work_item_with_tracker(
+        TrackerConfig::GitLab {
+            profile: "ghost_profile".to_string(),
+            project_path: "acme/widgets".to_string(),
+        },
+        r"!\d+",
+    );
+    let profiles = profile_map(vec![]);
+    let result = validate_tracker_configuration(&work_item, &profiles);
+    assert!(
+        matches!(&result, Err(IssueTrackerError::InvalidConfiguration(msg)) if msg.contains("ghost_profile")),
+        "expected an InvalidConfiguration error naming the unknown profile, got: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_validate_tracker_configuration_rejects_unknown_profile_name_for_linear() {
+    let work_item = work_item_with_tracker(
+        TrackerConfig::Linear {
+            profile: "absent_profile".to_string(),
+            team_key: "WID".to_string(),
+        },
+        r"WID-\d+",
+    );
+    let profiles = profile_map(vec![]);
+    let result = validate_tracker_configuration(&work_item, &profiles);
+    assert!(
+        matches!(&result, Err(IssueTrackerError::InvalidConfiguration(msg)) if msg.contains("absent_profile")),
+        "expected an InvalidConfiguration error naming the unknown profile, got: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_validate_tracker_configuration_rejects_jira_tracker_naming_azure_devops_profile() {
+    let profiles = profile_map(vec![(
+        "shared_profile",
+        azure_devops_profile("https://dev.azure.com/acme"),
+    )]);
+    let work_item = work_item_with_tracker(
+        TrackerConfig::Jira {
+            profile: "shared_profile".to_string(),
+            project_key: "ABC".to_string(),
+        },
+        r"JIRA-\d+",
+    );
+    let result = validate_tracker_configuration(&work_item, &profiles);
+    assert!(
+        matches!(&result, Err(IssueTrackerError::InvalidConfiguration(msg)) if msg.contains("shared_profile")),
+        "a jira tracker naming an azure_devops profile must be rejected, naming the profile: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_validate_tracker_configuration_rejects_gitlab_tracker_naming_linear_profile() {
+    let profiles = profile_map(vec![("shared_profile", linear_profile())]);
+    let work_item = work_item_with_tracker(
+        TrackerConfig::GitLab {
+            profile: "shared_profile".to_string(),
+            project_path: "acme/widgets".to_string(),
+        },
+        r"!\d+",
+    );
+    let result = validate_tracker_configuration(&work_item, &profiles);
+    assert!(
+        result.is_err(),
+        "a gitlab tracker naming a linear profile must be rejected"
+    );
+}
+
+#[test]
+fn test_validate_tracker_configuration_rejects_default_pattern_with_non_github_tracker() {
+    let profiles = profile_map(vec![(
+        "jira_prod",
+        jira_profile("https://jira.example.com"),
+    )]);
+    let work_item = work_item_with_tracker(
+        TrackerConfig::Jira {
+            profile: "jira_prod".to_string(),
+            project_key: "ABC".to_string(),
+        },
+        WORK_ITEM_REGEX, // left at the GitHub-shaped default -- the bug under test
+    );
+    let result = validate_tracker_configuration(&work_item, &profiles);
+    assert!(
+        matches!(&result, Err(IssueTrackerError::InvalidConfiguration(msg))
+            if msg.to_lowercase().contains("pattern")),
+        "expected an error naming the tracker/pattern mismatch, got: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_validate_tracker_configuration_passes_with_explicit_non_default_pattern_for_jira() {
+    let profiles = profile_map(vec![(
+        "jira_prod",
+        jira_profile("https://jira.example.com"),
+    )]);
+    let work_item = work_item_with_tracker(
+        TrackerConfig::Jira {
+            profile: "jira_prod".to_string(),
+            project_key: "ABC".to_string(),
+        },
+        r"JIRA-\d+",
+    );
+    assert!(validate_tracker_configuration(&work_item, &profiles).is_ok());
+}
+
+#[test]
+fn test_validate_tracker_configuration_passes_for_azure_devops_with_matching_profile() {
+    let profiles = profile_map(vec![(
+        "azdo_prod",
+        azure_devops_profile("https://dev.azure.com/acme"),
+    )]);
+    let work_item = work_item_with_tracker(
+        TrackerConfig::AzureDevOps {
+            profile: "azdo_prod".to_string(),
+            organization: "acme-org".to_string(),
+            project: "widgets".to_string(),
+        },
+        r"AB#\d+",
+    );
+    assert!(validate_tracker_configuration(&work_item, &profiles).is_ok());
+}
+
+#[test]
+fn test_validate_tracker_configuration_passes_for_gitlab_with_matching_profile() {
+    let profiles = profile_map(vec![(
+        "gitlab_prod",
+        gitlab_profile("https://gitlab.example.com"),
+    )]);
+    let work_item = work_item_with_tracker(
+        TrackerConfig::GitLab {
+            profile: "gitlab_prod".to_string(),
+            project_path: "acme/widgets".to_string(),
+        },
+        r"!\d+",
+    );
+    assert!(validate_tracker_configuration(&work_item, &profiles).is_ok());
+}
+
+#[test]
+fn test_validate_tracker_configuration_passes_for_linear_with_matching_profile() {
+    let profiles = profile_map(vec![("linear_prod", linear_profile())]);
+    let work_item = work_item_with_tracker(
+        TrackerConfig::Linear {
+            profile: "linear_prod".to_string(),
+            team_key: "WID".to_string(),
+        },
+        r"WID-\d+",
+    );
+    assert!(validate_tracker_configuration(&work_item, &profiles).is_ok());
+}
+
+#[test]
+fn test_validate_tracker_configuration_rejects_jira_project_key_containing_colon() {
+    // Confirms `validate_scoping_identifier` (Task 4) is actually invoked
+    // from this resolution path -- not re-testing the charset rules
+    // themselves, which are already covered by the `issue_trackers` crate's
+    // own test suite.
+    let profiles = profile_map(vec![(
+        "jira_prod",
+        jira_profile("https://jira.example.com"),
+    )]);
+    let work_item = work_item_with_tracker(
+        TrackerConfig::Jira {
+            profile: "jira_prod".to_string(),
+            project_key: "ABC:evil".to_string(),
+        },
+        r"JIRA-\d+",
+    );
+    let result = validate_tracker_configuration(&work_item, &profiles);
+    assert!(
+        matches!(&result, Err(IssueTrackerError::InvalidConfiguration(_))),
+        "a project_key containing ':' must be rejected via validate_scoping_identifier, got: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_validate_tracker_configuration_rejects_azure_devops_organization_containing_at_symbol() {
+    let profiles = profile_map(vec![(
+        "azdo_prod",
+        azure_devops_profile("https://dev.azure.com/acme"),
+    )]);
+    let work_item = work_item_with_tracker(
+        TrackerConfig::AzureDevOps {
+            profile: "azdo_prod".to_string(),
+            organization: "acme@evil".to_string(),
+            project: "widgets".to_string(),
+        },
+        r"AB#\d+",
+    );
+    let result = validate_tracker_configuration(&work_item, &profiles);
+    assert!(
+        result.is_err(),
+        "an organization identifier containing '@' must be rejected"
+    );
+}
+
+#[test]
+fn test_validate_tracker_configuration_rejects_gitlab_project_path_with_traversal_segment() {
+    let profiles = profile_map(vec![(
+        "gitlab_prod",
+        gitlab_profile("https://gitlab.example.com"),
+    )]);
+    let work_item = work_item_with_tracker(
+        TrackerConfig::GitLab {
+            profile: "gitlab_prod".to_string(),
+            project_path: "acme/../widgets".to_string(),
+        },
+        r"!\d+",
+    );
+    let result = validate_tracker_configuration(&work_item, &profiles);
+    assert!(
+        result.is_err(),
+        "a project_path containing a '..' traversal segment must be rejected"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 — `validate_tracker_profiles_https_only` (Task 6.7 eager startup
+// validation)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_validate_tracker_profiles_https_only_accepts_all_https_profiles() {
+    let profiles = profile_map(vec![
+        ("azdo", azure_devops_profile("https://dev.azure.com/acme")),
+        ("jira", jira_profile("https://jira.example.com")),
+        ("gitlab", gitlab_profile("https://gitlab.example.com")),
+        ("linear", linear_profile()),
+    ]);
+    assert!(validate_tracker_profiles_https_only(&profiles).is_ok());
+}
+
+#[test]
+fn test_validate_tracker_profiles_https_only_accepts_empty_map() {
+    let profiles = profile_map(vec![]);
+    assert!(validate_tracker_profiles_https_only(&profiles).is_ok());
+}
+
+#[test]
+fn test_validate_tracker_profiles_https_only_rejects_http_azure_devops() {
+    let profiles = profile_map(vec![(
+        "azdo",
+        azure_devops_profile("http://dev.azure.com/acme"),
+    )]);
+    let result = validate_tracker_profiles_https_only(&profiles);
+    assert!(
+        matches!(&result, Err(ConfigLoadError::InvalidTrackerProfile(msg)) if msg.contains("azdo")),
+        "expected InvalidTrackerProfile naming 'azdo', got: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_validate_tracker_profiles_https_only_rejects_http_jira() {
+    let profiles = profile_map(vec![("jira", jira_profile("http://jira.example.com"))]);
+    let result = validate_tracker_profiles_https_only(&profiles);
+    assert!(
+        matches!(&result, Err(ConfigLoadError::InvalidTrackerProfile(msg)) if msg.contains("jira")),
+        "expected InvalidTrackerProfile naming 'jira', got: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_validate_tracker_profiles_https_only_rejects_http_gitlab() {
+    let profiles = profile_map(vec![(
+        "gitlab",
+        gitlab_profile("http://gitlab.example.com"),
+    )]);
+    let result = validate_tracker_profiles_https_only(&profiles);
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_validate_tracker_profiles_https_only_rejects_second_entry_when_first_is_valid() {
+    // Stub-killer: a lazy implementation might only check a single
+    // arbitrary/first entry reached via iteration. Insert one valid HTTPS
+    // profile and one invalid HTTP profile; the invalid one must still be
+    // caught regardless of `HashMap` iteration order.
+    let profiles = profile_map(vec![
+        ("valid_jira", jira_profile("https://jira.example.com")),
+        ("broken_gitlab", gitlab_profile("http://gitlab.example.com")),
+    ]);
+    let result = validate_tracker_profiles_https_only(&profiles);
+    assert!(
+        result.is_err(),
+        "the invalid entry must be caught even when a valid entry is also present"
+    );
+}
+
+#[test]
+fn test_validate_tracker_profiles_https_only_rejects_non_https_schemes() {
+    // Not just "http://" -- any non-"https://" scheme (or no scheme at all)
+    // must be rejected.
+    for base_url in [
+        "ftp://jira.example.com",
+        "ws://jira.example.com",
+        "jira.example.com",
+    ] {
+        let profiles = profile_map(vec![("jira", jira_profile(base_url))]);
+        let result = validate_tracker_profiles_https_only(&profiles);
+        assert!(
+            result.is_err(),
+            "base_url {:?} is not https:// and must be rejected",
+            base_url
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 3 — Property-based tests
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #[test]
+    fn prop_work_item_merge_verify_exists_is_commutative(
+        a in any::<bool>(), b in any::<bool>()
+    ) {
+        let x = WorkItemPolicyConfig { verify_exists: a, ..Default::default() };
+        let y = WorkItemPolicyConfig { verify_exists: b, ..Default::default() };
+        prop_assert_eq!(
+            WorkItemPolicyConfig::merge(&x, &y).verify_exists,
+            WorkItemPolicyConfig::merge(&y, &x).verify_exists
+        );
+    }
+
+    #[test]
+    fn prop_work_item_merge_verify_exists_is_associative_and_matches_or_of_all_three(
+        a in any::<bool>(), b in any::<bool>(), c in any::<bool>()
+    ) {
+        let x = WorkItemPolicyConfig { verify_exists: a, ..Default::default() };
+        let y = WorkItemPolicyConfig { verify_exists: b, ..Default::default() };
+        let z = WorkItemPolicyConfig { verify_exists: c, ..Default::default() };
+
+        let left_first =
+            WorkItemPolicyConfig::merge(&WorkItemPolicyConfig::merge(&x, &y), &z).verify_exists;
+        let right_first =
+            WorkItemPolicyConfig::merge(&x, &WorkItemPolicyConfig::merge(&y, &z)).verify_exists;
+
+        prop_assert_eq!(left_first, right_first);
+        prop_assert_eq!(left_first, a || b || c);
+    }
+
+    #[test]
+    fn prop_validate_tracker_configuration_passes_for_any_well_formed_jira_project_key(
+        project_key in "[a-zA-Z][a-zA-Z0-9_-]{0,15}"
+    ) {
+        let profiles = profile_map(vec![(
+            "jira_prod",
+            jira_profile("https://jira.example.com"),
+        )]);
+        let work_item = work_item_with_tracker(
+            TrackerConfig::Jira {
+                profile: "jira_prod".to_string(),
+                project_key: project_key.clone(),
+            },
+            r"JIRA-\d+",
+        );
+        prop_assert!(
+            validate_tracker_configuration(&work_item, &profiles).is_ok(),
+            "project_key {:?} is charset-valid and non-empty, and should resolve",
+            project_key
+        );
+    }
+
+    #[test]
+    fn prop_validate_tracker_configuration_rejects_any_unknown_profile_name(
+        project_key in "[a-zA-Z][a-zA-Z0-9_-]{0,15}",
+        profile_name in "[a-zA-Z][a-zA-Z0-9_-]{0,15}"
+    ) {
+        let profiles = profile_map(vec![]); // operator has defined zero profiles
+        let work_item = work_item_with_tracker(
+            TrackerConfig::Jira {
+                profile: profile_name,
+                project_key,
+            },
+            r"JIRA-\d+",
+        );
+        prop_assert!(validate_tracker_configuration(&work_item, &profiles).is_err());
+    }
 }

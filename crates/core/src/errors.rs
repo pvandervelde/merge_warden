@@ -47,6 +47,19 @@ pub enum ConfigLoadError {
     /// their configuration file.
     #[error("Invalid repository scope pattern: {0}")]
     InvalidRepositoryScopePattern(String),
+
+    /// An `ApplicationDefaults.tracker_profiles` entry failed
+    /// `merge_warden_issue_trackers::TrackerProfile::validate` (e.g. a
+    /// non-`https://` `base_url`).
+    ///
+    /// The inner `String` names the offending profile and embeds the
+    /// underlying `merge_warden_issue_trackers::IssueTrackerError` message,
+    /// so operators can locate the bad entry in their configuration file.
+    /// Raised eagerly at server startup (Task 6.7), mirroring
+    /// [`ConfigLoadError::InvalidRepositoryScopePattern`]'s fail-fast
+    /// precedent — never deferred to first use at webhook-handling time.
+    #[error("Invalid tracker profile: {0}")]
+    InvalidTrackerProfile(String),
 }
 
 /// Main error type for Merge Warden operations.
