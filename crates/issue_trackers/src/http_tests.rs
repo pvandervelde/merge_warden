@@ -1377,7 +1377,7 @@ proptest! {
     /// this property false for reasons unrelated to a bug.
     #[test]
     fn test_property_curated_public_v4_addresses_are_never_blocked(
-        first in prop::sample::select(vec![1u8, 8, 9, 11, 20, 50, 74, 93, 151, 203, 230]),
+        first in prop::sample::select(vec![1u8, 8, 9, 11, 20, 50, 74, 93, 151, 198, 203]),
         b in any::<u8>(), c in any::<u8>(), d in any::<u8>(),
     ) {
         prop_assert!(!is_blocked_address(v4(first, b, c, d)));
@@ -1385,10 +1385,21 @@ proptest! {
 
     /// `2000::/3` is the IANA global-unicast allocation and does not
     /// intersect `::1`, `fe80::/10`, or `fc00::/7` for any value of the
-    /// remaining, randomly generated segments.
+    /// remaining, randomly generated segments. `0x2002` (the 6to4 prefix)
+    /// and `0x0064` (the first segment of the NAT64 well-known prefix,
+    /// `64:ff9b::/96`) are excluded from the sampled first segment: both
+    /// values are now unwrapped to their embedded IPv4 address rather than
+    /// treated as an opaque native IPv6 address, so this property — which
+    /// asserts the *native* address is never blocked regardless of the
+    /// remaining segments — would otherwise sometimes fail whenever the
+    /// randomly generated remaining segments happen to encode a blocked
+    /// IPv4 address, for reasons unrelated to a bug in this property.
     #[test]
     fn test_property_curated_public_v6_addresses_are_never_blocked(
-        first in 0x2000u16..=0x3fffu16,
+        first in (0x2000u16..=0x3fffu16).prop_filter(
+            "excludes the 6to4 (0x2002) and NAT64 (0x0064) embedding prefixes",
+            |first| *first != 0x2002 && *first != 0x0064,
+        ),
         s1 in any::<u16>(), s2 in any::<u16>(), s3 in any::<u16>(),
         s4 in any::<u16>(), s5 in any::<u16>(), s6 in any::<u16>(), s7 in any::<u16>(),
     ) {

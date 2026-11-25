@@ -102,15 +102,27 @@ pub struct CappedResponse {
 }
 
 /// Returns `true` iff `addr` falls inside one of the loopback, link-local,
-/// private, or cloud-metadata ranges §6 point 3 requires every non-GitHub
-/// adapter to block, checked against an address obtained *after* DNS
-/// resolution (never a hostname string):
+/// private, unspecified, broadcast, multicast, carrier-grade-NAT, or
+/// cloud-metadata ranges §6 point 3 requires every non-GitHub adapter to
+/// block, checked against an address obtained *after* DNS resolution (never
+/// a hostname string):
 ///
 /// - IPv4: `127.0.0.0/8` (loopback), `169.254.0.0/16` (link-local; covers the
 ///   `169.254.169.254` cloud-metadata address), `10.0.0.0/8`,
-///   `172.16.0.0/12`, `192.168.0.0/16` (private-use).
-/// - IPv6: `::1` (loopback), `fe80::/10` (link-local),
-///   `fc00::/7` (unique local).
+///   `172.16.0.0/12`, `192.168.0.0/16` (private-use), `0.0.0.0/8`
+///   (unspecified — the whole `/8`, not just the literal `0.0.0.0`, since a
+///   `connect()` to any address in this block is often treated by the kernel
+///   as loopback), `255.255.255.255` (broadcast), `224.0.0.0/4` (multicast),
+///   and `100.64.0.0/10` (RFC 6598 shared/carrier-grade-NAT space, which
+///   covers the Alibaba Cloud metadata address `100.100.100.200`).
+/// - IPv6: `::1` (loopback), `fe80::/10` (link-local), `fc00::/7`
+///   (unique local), `::` (unspecified), `ff00::/8` (multicast).
+/// - Legacy IPv4-in-IPv6 embeddings are unwrapped and the carried IPv4
+///   address checked against the same IPv4 ranges above (minus the
+///   `0.0.0.0/8` unspecified rule — see [`is_blocked_ipv4_embedded`]):
+///   IPv4-mapped (`::ffff:a.b.c.d`), deprecated IPv4-compatible
+///   (`::a.b.c.d`), 6to4 (`2002::/16`), and the NAT64 well-known prefix
+///   (`64:ff9b::/96`).
 ///
 /// This function is pure and synchronous specifically so it can be unit- and
 /// property-tested directly against every range boundary without needing a
@@ -119,40 +131,118 @@ pub struct CappedResponse {
 pub fn is_blocked_address(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+        IpAddr::V6(v6) => {
             // `::ffff:a.b.c.d` — not in the literal §6 point-3 range list,
             // but a well-known bypass technique for an IP-range check that
             // only inspects the "native" address family: unwrap to the
             // carried IPv4 address and apply the same IPv4 ranges to it.
-            Some(mapped) => is_blocked_ipv4(mapped),
-            None => is_blocked_ipv6(v6),
-        },
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ipv4_embedded(mapped);
+            }
+            if is_blocked_ipv6(v6) {
+                return true;
+            }
+            if let Some(embedded) = embedded_ipv4_from_legacy_encoding(v6) {
+                return is_blocked_ipv4_embedded(embedded);
+            }
+            false
+        }
     }
 }
 
-/// `is_blocked_address`'s IPv4 half: loopback (`127.0.0.0/8`), link-local
-/// (`169.254.0.0/16`, which covers the `169.254.169.254` cloud-metadata
-/// address), and the three RFC 1918 private-use ranges (`10.0.0.0/8`,
-/// `172.16.0.0/12`, `192.168.0.0/16`). Delegates to `std::net::Ipv4Addr`'s
-/// own `is_loopback`/`is_link_local`/`is_private` predicates rather than
-/// re-deriving the exact same octet-range arithmetic by hand, so this
-/// function cannot silently drift from the standard library's own,
-/// well-tested definition of each range.
+/// Extracts the carried IPv4 address from the two legacy IPv4-in-IPv6
+/// embedding schemes [`is_blocked_address`] unwraps beyond IPv4-mapped
+/// (already handled via `to_ipv4_mapped` before this function is ever
+/// called): deprecated IPv4-compatible (`::a.b.c.d`, first 96 bits zero, no
+/// `ffff` marker segment) and 6to4 (`2002::/16`, embedding the address in the
+/// 32 bits immediately following the `2002:` prefix). Returns `None` when
+/// `addr` matches neither scheme.
+fn embedded_ipv4_from_legacy_encoding(addr: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segments = addr.segments();
+    if segments[0..6] == [0, 0, 0, 0, 0, 0] {
+        return Some(ipv4_from_segments(segments[6], segments[7]));
+    }
+    if segments[0] == 0x2002 {
+        return Some(ipv4_from_segments(segments[1], segments[2]));
+    }
+    if segments[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return Some(ipv4_from_segments(segments[6], segments[7]));
+    }
+    None
+}
+
+/// Builds an [`Ipv4Addr`] from two 16-bit segments carrying its 32 bits, as
+/// found embedded in an IPv6 address under one of the legacy encoding
+/// schemes [`embedded_ipv4_from_legacy_encoding`] recognises.
+fn ipv4_from_segments(high: u16, low: u16) -> Ipv4Addr {
+    Ipv4Addr::new(
+        (high >> 8) as u8,
+        (high & 0xff) as u8,
+        (low >> 8) as u8,
+        (low & 0xff) as u8,
+    )
+}
+
+/// `is_blocked_address`'s IPv4 half for a genuinely native IPv4 input (never
+/// an address recovered from unwrapping an IPv6 embedding — see
+/// [`is_blocked_ipv4_embedded`] for that narrower case): every check
+/// [`is_blocked_ipv4_embedded`] performs, plus the `0.0.0.0/8` unspecified
+/// rule (the *whole* `/8`, not only the literal `0.0.0.0` std's own
+/// `is_unspecified` checks for — on Linux, `connect()` to any address in this
+/// block is often treated by the kernel as loopback, a well-documented
+/// SSRF-filter-bypass).
 fn is_blocked_ipv4(addr: Ipv4Addr) -> bool {
-    addr.is_loopback() || addr.is_link_local() || addr.is_private()
+    addr.octets()[0] == 0 || is_blocked_ipv4_embedded(addr)
+}
+
+/// The narrower IPv4-range check applied to an address recovered by
+/// unwrapping a legacy IPv4-in-IPv6 embedding (IPv4-mapped, deprecated
+/// IPv4-compatible, 6to4, or NAT64) — every check [`is_blocked_ipv4`]
+/// performs *except* the `0.0.0.0/8` whole-`/8` unspecified rule. That rule
+/// is deliberately omitted here: an embedded `0.0.0.2`-style address (e.g.
+/// the deprecated-IPv4-compatible form of a native IPv6 address adjacent to
+/// `::1`) is not itself a native `0.x.x.x` input and must not be blocked via
+/// this path, since `Ipv6Addr::UNSPECIFIED` (`::`) and the true `::1`
+/// loopback are already covered directly by [`is_blocked_ipv6`] before this
+/// function is ever reached. Delegates to `std::net::Ipv4Addr`'s own
+/// `is_loopback`/`is_link_local`/`is_private`/`is_broadcast`/`is_multicast`
+/// predicates rather than re-deriving the exact same octet-range arithmetic
+/// by hand, so this function cannot silently drift from the standard
+/// library's own, well-tested definition of each range.
+fn is_blocked_ipv4_embedded(addr: Ipv4Addr) -> bool {
+    addr.is_loopback()
+        || addr.is_link_local()
+        || addr.is_private()
+        || addr.is_broadcast()
+        || addr.is_multicast()
+        || is_cgnat_ipv4(addr)
+}
+
+/// Returns `true` iff `addr` falls inside `100.64.0.0/10` (RFC 6598
+/// shared/carrier-grade-NAT address space) — not in the literal §6 point-3
+/// range list, but the Alibaba Cloud instance-metadata endpoint
+/// (`100.100.100.200`) falls inside it, directly analogous to the
+/// already-blocked `169.254.169.254` AWS/Azure/GCP metadata address, just for
+/// a different cloud provider.
+fn is_cgnat_ipv4(addr: Ipv4Addr) -> bool {
+    let octets = addr.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
 }
 
 /// `is_blocked_address`'s IPv6 half: loopback (`::1`), link-local
-/// (`fe80::/10`), and unique-local (`fc00::/7`). Checked directly against
-/// the first 16-bit segment's numeric range (rather than via a
-/// `to_ipv4_mapped`-style std helper, since std does not expose an
-/// `is_unique_local`/`is_unicast_link_local` pair with exactly these
-/// semantics on stable `Ipv6Addr` in every targeted toolchain) — the ranges
-/// are each expressed as an inclusive bound on `segments()[0]` alone,
+/// (`fe80::/10`), unique-local (`fc00::/7`), unspecified (`::`), and
+/// multicast (`ff00::/8`). The link-local and unique-local ranges are
+/// checked directly against the first 16-bit segment's numeric range
+/// (rather than via a `to_ipv4_mapped`-style std helper, since std does not
+/// expose an `is_unique_local`/`is_unicast_link_local` pair with exactly
+/// these semantics on stable `Ipv6Addr` in every targeted toolchain) — the
+/// ranges are each expressed as an inclusive bound on `segments()[0]` alone,
 /// matching the property tests, which likewise constrain only the first
-/// segment and leave the remaining seven fully arbitrary.
+/// segment and leave the remaining seven fully arbitrary. Unspecified and
+/// multicast delegate to `std::net::Ipv6Addr`'s own
+/// `is_unspecified`/`is_multicast` predicates.
 fn is_blocked_ipv6(addr: Ipv6Addr) -> bool {
-    if addr == Ipv6Addr::LOCALHOST {
+    if addr == Ipv6Addr::LOCALHOST || addr.is_unspecified() || addr.is_multicast() {
         return true;
     }
     let first = addr.segments()[0];
