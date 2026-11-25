@@ -697,10 +697,116 @@ fn test_is_blocked_address_rejects_ipv4_mapped_cloud_metadata() {
     assert_blocked(v6([0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0xa9fe]));
 }
 
+// `0.0.0.0` is a well-documented SSRF-filter-bypass: on Linux, `connect()`
+// to `0.0.0.0` is often treated by the kernel as `127.0.0.1`, so a filter
+// that blocks the literal `127.0.0.1` but allows `0.0.0.0` can still be
+// routed straight to loopback. The three tests below used to be a single
+// `test_is_blocked_address_does_not_panic_on_unspecified_addresses`, which
+// only asserted the call didn't panic — never that the address was actually
+// blocked. Strengthened here to assert the real verdict, since the weaker
+// assertion is exactly what let this gap go unnoticed.
 #[test]
-fn test_is_blocked_address_does_not_panic_on_unspecified_addresses() {
-    let _ = is_blocked_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    let _ = is_blocked_address(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+fn test_is_blocked_address_rejects_ipv4_unspecified_address() {
+    assert_blocked(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+}
+
+#[test]
+fn test_is_blocked_address_rejects_address_inside_the_unspecified_v4_block() {
+    assert_blocked(v4(0, 0, 0, 1));
+}
+
+#[test]
+fn test_is_blocked_address_rejects_ipv6_unspecified_address() {
+    assert_blocked(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+}
+
+// `100.64.0.0/10` (RFC 6598 shared/carrier-grade-NAT address space) is not
+// in the literal §6 point-3 range list, but Alibaba Cloud's
+// instance-metadata endpoint (`100.100.100.200`) falls inside it — directly
+// analogous to the already-blocked `169.254.169.254` AWS/Azure/GCP metadata
+// address, just for a different cloud provider. The spec's own rationale
+// for blocking `169.254.0.0/16` extends naturally to this range.
+#[test]
+fn test_is_blocked_address_rejects_cgnat_range_start() {
+    assert_blocked(v4(100, 64, 0, 0));
+}
+
+#[test]
+fn test_is_blocked_address_rejects_cgnat_range_end() {
+    assert_blocked(v4(100, 127, 255, 255));
+}
+
+#[test]
+fn test_is_blocked_address_rejects_alibaba_cloud_metadata_address() {
+    assert_blocked(v4(100, 100, 100, 200));
+}
+
+#[test]
+fn test_is_blocked_address_allows_address_just_below_cgnat_range() {
+    assert_allowed(v4(100, 63, 255, 255));
+}
+
+#[test]
+fn test_is_blocked_address_allows_address_just_above_cgnat_range() {
+    assert_allowed(v4(100, 128, 0, 0));
+}
+
+// Legacy IPv4-in-IPv6 embedding schemes other than IPv4-mapped
+// (`::ffff:a.b.c.d`, already handled above): IPv4-compatible (deprecated,
+// no `ffff` marker segment), 6to4 (`2002::/16`, embedding the IPv4 address
+// in the 32 bits immediately following the `2002:` prefix), and the NAT64
+// well-known prefix (`64:ff9b::/96`, embedding the IPv4 address in the
+// trailing 32 bits). None of these are in the literal §6 point-3 range
+// list, but each is a well-known mechanism for smuggling a blocked IPv4
+// address past a check that only inspects the "native" IPv6 ranges.
+#[test]
+fn test_is_blocked_address_rejects_deprecated_ipv4_compatible_loopback() {
+    // ::127.0.0.1 — first 96 bits zero, trailing 32 bits carry the IPv4
+    // address directly (no `ffff` marker segment, unlike the IPv4-mapped
+    // form already handled by `to_ipv4_mapped`).
+    assert_blocked(v6([0, 0, 0, 0, 0, 0, 0x7f00, 0x0001]));
+}
+
+#[test]
+fn test_is_blocked_address_rejects_6to4_encoded_private_address() {
+    // 2002:0a00:0001:: is the 6to4 encoding of 10.0.0.1 (private).
+    assert_blocked(v6([0x2002, 0x0a00, 0x0001, 0, 0, 0, 0, 0]));
+}
+
+#[test]
+fn test_is_blocked_address_allows_6to4_encoded_public_address() {
+    // 2002:0808:0808:: is the 6to4 encoding of 8.8.8.8 (public). Only the
+    // embedded address's own blocked-ness should matter, not "all 6to4
+    // traffic is suspicious" — overcorrecting here would block legitimate
+    // 6to4 traffic to any public destination.
+    assert_allowed(v6([0x2002, 0x0808, 0x0808, 0, 0, 0, 0, 0]));
+}
+
+#[test]
+fn test_is_blocked_address_rejects_nat64_encoded_loopback_address() {
+    // 64:ff9b::7f00:1 is the NAT64 well-known-prefix encoding of 127.0.0.1
+    // (0x7f00_0001 across the trailing two 16-bit segments).
+    assert_blocked(v6([0x0064, 0xff9b, 0, 0, 0, 0, 0x7f00, 0x0001]));
+}
+
+// Broadcast (`255.255.255.255`) and multicast (`224.0.0.0/4` IPv4,
+// `ff00::/8` IPv6) are not in the literal §6 point-3 range list either, but
+// a TCP connect to any of them isn't a meaningful way to reach an internal
+// service, so closing them off is cheap defense-in-depth while already in
+// this code.
+#[test]
+fn test_is_blocked_address_rejects_ipv4_broadcast_address() {
+    assert_blocked(v4(255, 255, 255, 255));
+}
+
+#[test]
+fn test_is_blocked_address_rejects_ipv4_multicast_address() {
+    assert_blocked(v4(224, 0, 0, 1));
+}
+
+#[test]
+fn test_is_blocked_address_rejects_ipv6_multicast_address() {
+    assert_blocked(v6([0xff02, 0, 0, 0, 0, 0, 0, 0x0001]));
 }
 
 // ---------------------------------------------------------------------------
@@ -1228,6 +1334,18 @@ proptest! {
     #[test]
     fn test_property_every_address_in_private_192_168_range_is_blocked(c in any::<u8>(), d in any::<u8>()) {
         prop_assert!(is_blocked_address(v4(192, 168, c, d)));
+    }
+
+    /// Same, for `100.64.0.0/10` (RFC 6598 shared/carrier-grade-NAT address
+    /// space, which the Alibaba Cloud metadata address `100.100.100.200`
+    /// falls inside of) — the second octet is constrained to the `64..=127`
+    /// span a `/10` prefix on `100.64.0.0` actually covers, rather than any
+    /// `100.x.x.x` address, with the remaining two octets fully arbitrary.
+    #[test]
+    fn test_property_every_address_in_cgnat_range_is_blocked(
+        b in 64u8..=127u8, c in any::<u8>(), d in any::<u8>(),
+    ) {
+        prop_assert!(is_blocked_address(v4(100, b, c, d)));
     }
 
     /// Same, for `fe80::/10` — the first 16-bit segment is constrained to
