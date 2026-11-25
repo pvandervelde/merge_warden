@@ -294,6 +294,106 @@ fn test_tracker_profile_linear_kind_is_linear() {
     assert_eq!(profile.kind(), TrackerKind::Linear);
 }
 
+// ── TrackerConfig::kind() ─────────────────────────────────────────────────
+//
+// Direct, per-variant coverage of `TrackerConfig::kind()` (Task 6.0),
+// mirroring the `TrackerProfile::kind()` tests above. This method has no
+// viable `cargo-mutants` mutant of its own (the only generated mutant --
+// replacing the whole function body with `Default::default()` -- fails to
+// compile because `TrackerKind` does not derive `Default`), so these tests
+// are the only thing standing between the match arms below and a silent
+// mis-mapping (e.g. `Jira` resolving to `TrackerKind::GitLab`). Without
+// them, a swapped arm would only be caught indirectly -- and only for some
+// variant pairs -- by `merge_warden_core::config::validate_tracker_configuration`'s
+// tests in a different crate.
+#[test]
+fn test_tracker_config_github_kind_is_github() {
+    assert_eq!(TrackerConfig::GitHub.kind(), TrackerKind::GitHub);
+}
+
+#[test]
+fn test_tracker_config_github_repository_kind_is_github() {
+    let config = TrackerConfig::GitHubRepository {
+        owner: "octo-org".to_string(),
+        repo: "octo-repo".to_string(),
+    };
+    assert_eq!(config.kind(), TrackerKind::GitHub);
+}
+
+#[test]
+fn test_tracker_config_azure_devops_kind_is_azure_devops() {
+    let config = TrackerConfig::AzureDevOps {
+        profile: "ado-prod".to_string(),
+        organization: "my-org".to_string(),
+        project: "my-project".to_string(),
+    };
+    assert_eq!(config.kind(), TrackerKind::AzureDevOps);
+}
+
+#[test]
+fn test_tracker_config_jira_kind_is_jira() {
+    let config = TrackerConfig::Jira {
+        profile: "jira-prod".to_string(),
+        project_key: "PROJ".to_string(),
+    };
+    assert_eq!(config.kind(), TrackerKind::Jira);
+}
+
+#[test]
+fn test_tracker_config_gitlab_kind_is_gitlab() {
+    let config = TrackerConfig::GitLab {
+        profile: "gitlab-prod".to_string(),
+        project_path: "group/project".to_string(),
+    };
+    assert_eq!(config.kind(), TrackerKind::GitLab);
+}
+
+#[test]
+fn test_tracker_config_linear_kind_is_linear() {
+    let config = TrackerConfig::Linear {
+        profile: "linear-prod".to_string(),
+        team_key: "ENG".to_string(),
+    };
+    assert_eq!(config.kind(), TrackerKind::Linear);
+}
+
+#[test]
+fn test_tracker_config_kind_variants_are_pairwise_distinct_except_github_aliases() {
+    // `GitHub` and `GitHubRepository` are the one intentional alias pair
+    // (both resolve to `TrackerKind::GitHub`); every other pair of variants
+    // must resolve to a different kind, or `validate_profile_kind` could
+    // accept a profile defined for the wrong tracker.
+    let azure = TrackerConfig::AzureDevOps {
+        profile: "p".to_string(),
+        organization: "o".to_string(),
+        project: "p".to_string(),
+    };
+    let jira = TrackerConfig::Jira {
+        profile: "p".to_string(),
+        project_key: "K".to_string(),
+    };
+    let gitlab = TrackerConfig::GitLab {
+        profile: "p".to_string(),
+        project_path: "g/p".to_string(),
+    };
+    let linear = TrackerConfig::Linear {
+        profile: "p".to_string(),
+        team_key: "K".to_string(),
+    };
+
+    let kinds = [azure.kind(), jira.kind(), gitlab.kind(), linear.kind()];
+    for (i, a) in kinds.iter().enumerate() {
+        for (j, b) in kinds.iter().enumerate() {
+            if i != j {
+                assert_ne!(
+                    a, b,
+                    "variants at index {i} and {j} resolved to the same kind {a:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn test_tracker_profile_azure_devops_serializes_kind_tag_as_azure_devops_not_azure_dev_ops() {
     // Pins the literal wire value against naive `snake_case` word-splitting
