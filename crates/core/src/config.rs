@@ -1617,6 +1617,27 @@ pub struct CurrentPullRequestValidationConfiguration {
     /// The label to apply when no work item reference is found. No label will be applied if set to `None`.
     pub missing_work_item_label: Option<String>,
 
+    /// Opt-in live verification against the configured issue tracker, mirroring
+    /// [`WorkItemPolicyConfig::verify_exists`] after the merge chain has resolved
+    /// it. `false` (the default) preserves syntactic-only behaviour exactly.
+    ///
+    /// NOTE: as of this struct-shape change, [`PolicySet::to_validation_config`]
+    /// does not yet copy `PolicySet.work_item.verify_exists` into this field —
+    /// it is always `false` here regardless of merged policy. See
+    /// `docs/spec/interfaces/core-config-validation.md` ("Work Item Verification
+    /// Additions") and the Task 6.0 security-review gap this field exists to close.
+    pub verify_exists: bool,
+
+    /// Which tracker to verify against, mirroring [`WorkItemPolicyConfig::tracker`]
+    /// after the merge chain has resolved it.
+    ///
+    /// NOTE: as of this struct-shape change, [`PolicySet::to_validation_config`]
+    /// does not yet copy `PolicySet.work_item.tracker` into this field — it is
+    /// always `issue_trackers::TrackerConfig::default()` here regardless of
+    /// merged policy. See the Task 6.0 security-review gap this field exists
+    /// to close.
+    pub tracker: issue_trackers::TrackerConfig,
+
     /// Configuration for PR size checking
     pub pr_size_check: PrSizeCheckConfig,
 
@@ -1669,6 +1690,8 @@ impl CurrentPullRequestValidationConfiguration {
             enforce_work_item_references: app.enable_work_item_validation,
             work_item_reference_pattern: app.default_work_item_pattern.clone(),
             missing_work_item_label: app.default_missing_work_item_label.clone(),
+            verify_exists: false,
+            tracker: issue_trackers::TrackerConfig::default(),
             pr_size_check: app.pr_size_check.clone(),
             change_type_labels: Some(app.change_type_labels.clone()),
             wip_check: app.wip_check.clone(),
@@ -1709,6 +1732,8 @@ impl CurrentPullRequestValidationConfiguration {
                 WORK_ITEM_REGEX.to_string()
             },
             missing_work_item_label,
+            verify_exists: false,
+            tracker: issue_trackers::TrackerConfig::default(),
             pr_size_check: pr_size_check.unwrap_or_default(),
             change_type_labels: None, // Use default behavior for tests
             wip_check: WipCheckConfig::default(),
@@ -1731,6 +1756,8 @@ impl Default for CurrentPullRequestValidationConfiguration {
             enforce_work_item_references: true,
             work_item_reference_pattern: WORK_ITEM_REGEX.to_string(),
             missing_work_item_label: Some(MISSING_WORK_ITEM_LABEL.to_string()),
+            verify_exists: false,
+            tracker: issue_trackers::TrackerConfig::default(),
             pr_size_check: PrSizeCheckConfig::default(),
             change_type_labels: None, // Default to None, will be populated from app defaults
             wip_check: WipCheckConfig::default(),
@@ -1960,6 +1987,12 @@ impl RepositoryProvidedConfig {
             enforce_work_item_references,
             work_item_reference_pattern,
             missing_work_item_label,
+            // Legacy `RepositoryProvidedConfig::to_validation_config` path (being
+            // superseded by `PolicySet::to_validation_config`, see that method's
+            // doc comment). Not wired to forward verify_exists/tracker — tracked
+            // by the same Task 6.0 security-review gap as the `PolicySet` path.
+            verify_exists: false,
+            tracker: issue_trackers::TrackerConfig::default(),
             pr_size_check,
             change_type_labels: self.change_type_labels.clone(),
             wip_check,
@@ -2689,6 +2722,14 @@ impl PolicySet {
             invalid_title_label: self.title.label_if_missing.clone(),
             enforce_work_item_references: self.work_item.required,
             work_item_reference_pattern: self.work_item.pattern.clone(),
+            // TODO(Task 10 / GREEN for the Task 6.0 security-review gap):
+            // must become `self.work_item.verify_exists` /
+            // `self.work_item.tracker.clone()`. Left hardcoded here
+            // deliberately — this RED-phase struct-shape change only adds
+            // the fields; it must NOT also fix the forwarding bug the new
+            // failing tests in config_tests.rs exist to prove.
+            verify_exists: false,
+            tracker: issue_trackers::TrackerConfig::default(),
             missing_work_item_label: self.work_item.label_if_missing.clone(),
             pr_size_check: self.size.clone(),
             change_type_labels: Some(self.change_type_labels.clone()),

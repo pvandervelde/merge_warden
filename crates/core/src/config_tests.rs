@@ -7588,6 +7588,137 @@ fn test_policy_set_to_validation_config_change_type_labels_wrapped_in_some() {
 }
 
 // ============================================================
+// Security-review gap (Task 6.0, post-implementation audit):
+// `WorkItemPolicyConfig::merge` correctly computes the effective
+// `verify_exists`/`tracker` fields through the full four-tier merge chain
+// (see the merge-rule tests further down in this file), but
+// `PolicySet::to_validation_config` never reads
+// `self.work_item.verify_exists` / `self.work_item.tracker` when building
+// `CurrentPullRequestValidationConfiguration` — the two merged fields are
+// silently discarded before they ever reach production code that reads
+// `CurrentPullRequestValidationConfiguration` (`crates/server`,
+// `crates/cli`). This makes `verify_exists = true` a no-op in production
+// despite round-tripping correctly through config parsing and merge.
+//
+// These tests are RED against the current (unfixed) `to_validation_config`:
+// both fields are hardcoded (`false` / `TrackerConfig::default()`) at the
+// struct-literal level rather than copied from `self.work_item`.
+// ============================================================
+
+#[test]
+fn test_policy_set_to_validation_config_verify_exists_forwarded() {
+    let mut ps = PolicySet::default();
+    ps.work_item.verify_exists = true;
+    let app = ApplicationDefaults::default();
+    let cfg = ps.to_validation_config(&app);
+    assert!(
+        cfg.verify_exists,
+        "verify_exists must be forwarded from PolicySet.work_item.verify_exists, \
+         but to_validation_config currently discards it"
+    );
+}
+
+#[test]
+fn test_policy_set_to_validation_config_verify_exists_false_preserved() {
+    let mut ps = PolicySet::default();
+    ps.work_item.verify_exists = false;
+    let app = ApplicationDefaults::default();
+    let cfg = ps.to_validation_config(&app);
+    assert!(
+        !cfg.verify_exists,
+        "verify_exists must be forwarded as false when PolicySet.work_item.verify_exists is false"
+    );
+}
+
+#[test]
+fn test_policy_set_to_validation_config_tracker_forwarded() {
+    let mut ps = PolicySet::default();
+    ps.work_item.tracker = TrackerConfig::GitHubRepository {
+        owner: "x".to_string(),
+        repo: "y".to_string(),
+    };
+    let app = ApplicationDefaults::default();
+    let cfg = ps.to_validation_config(&app);
+    assert_eq!(
+        cfg.tracker,
+        TrackerConfig::GitHubRepository {
+            owner: "x".to_string(),
+            repo: "y".to_string(),
+        },
+        "tracker must be forwarded from PolicySet.work_item.tracker, \
+         but to_validation_config currently discards it"
+    );
+}
+
+#[test]
+fn test_policy_set_to_validation_config_tracker_default_preserved() {
+    let ps = PolicySet::default();
+    let app = ApplicationDefaults::default();
+    let cfg = ps.to_validation_config(&app);
+    assert_eq!(
+        cfg.tracker,
+        TrackerConfig::default(),
+        "tracker must forward PolicySet.work_item.tracker's default value \
+         (TrackerConfig::GitHub) when no override is set"
+    );
+}
+
+// ============================================================
+// Security-review gap (Task 6.0) — end-to-end through
+// resolve_pull_request_config, not just PolicySet::to_validation_config in
+// isolation. Proves a repo config setting `verify_exists = true` and a
+// `[tracker]` table actually produces a
+// `CurrentPullRequestValidationConfiguration` with those values set,
+// through the real production entry point used by `crates/server` and
+// `crates/cli`.
+// ============================================================
+
+#[tokio::test]
+async fn test_resolve_pull_request_config_verify_exists_and_tracker_forwarded() {
+    let repo_toml = r#"
+schemaVersion = 1
+
+[policies.pullRequests.workItem]
+verify_exists = true
+
+[policies.pullRequests.workItem.tracker]
+kind = "github_repository"
+owner = "x"
+repo = "y"
+"#;
+    let fetcher = MockFetcher::new(Some(repo_toml.to_string()));
+    let app = ApplicationDefaults::default();
+    let result = resolve_pull_request_config(
+        "owner",
+        "repo",
+        "path",
+        &fetcher,
+        &app,
+        None,
+        &NoopMetricsRecorder,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        result.verify_exists,
+        "resolve_pull_request_config must forward a repo-config verify_exists = true \
+         into CurrentPullRequestValidationConfiguration.verify_exists, but it is \
+         currently dropped before reaching the returned struct"
+    );
+    assert_eq!(
+        result.tracker,
+        TrackerConfig::GitHubRepository {
+            owner: "x".to_string(),
+            repo: "y".to_string(),
+        },
+        "resolve_pull_request_config must forward a repo-config [tracker] table \
+         into CurrentPullRequestValidationConfiguration.tracker, but it is \
+         currently dropped before reaching the returned struct"
+    );
+}
+
+// ============================================================
 // resolve_pull_request_config — Tier 4 > Tier 3
 // (app enforcement flag beats org enforced)
 // ============================================================
