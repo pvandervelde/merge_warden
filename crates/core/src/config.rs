@@ -1621,21 +1621,21 @@ pub struct CurrentPullRequestValidationConfiguration {
     /// [`WorkItemPolicyConfig::verify_exists`] after the merge chain has resolved
     /// it. `false` (the default) preserves syntactic-only behaviour exactly.
     ///
-    /// NOTE: as of this struct-shape change, [`PolicySet::to_validation_config`]
-    /// does not yet copy `PolicySet.work_item.verify_exists` into this field —
-    /// it is always `false` here regardless of merged policy. See
+    /// Forwarded from `PolicySet.work_item.verify_exists` by
+    /// [`PolicySet::to_validation_config`] (and from the single-tier
+    /// `WorkItemPolicyConfig` by the legacy
+    /// [`RepositoryProvidedConfig::to_validation_config`] path). See
     /// `docs/spec/interfaces/core-config-validation.md` ("Work Item Verification
-    /// Additions") and the Task 6.0 security-review gap this field exists to close.
+    /// Additions").
     pub verify_exists: bool,
 
     /// Which tracker to verify against, mirroring [`WorkItemPolicyConfig::tracker`]
     /// after the merge chain has resolved it.
     ///
-    /// NOTE: as of this struct-shape change, [`PolicySet::to_validation_config`]
-    /// does not yet copy `PolicySet.work_item.tracker` into this field — it is
-    /// always `issue_trackers::TrackerConfig::default()` here regardless of
-    /// merged policy. See the Task 6.0 security-review gap this field exists
-    /// to close.
+    /// Forwarded from `PolicySet.work_item.tracker` by
+    /// [`PolicySet::to_validation_config`] (and from the single-tier
+    /// `WorkItemPolicyConfig` by the legacy
+    /// [`RepositoryProvidedConfig::to_validation_config`] path).
     pub tracker: issue_trackers::TrackerConfig,
 
     /// Configuration for PR size checking
@@ -1989,10 +1989,11 @@ impl RepositoryProvidedConfig {
             missing_work_item_label,
             // Legacy `RepositoryProvidedConfig::to_validation_config` path (being
             // superseded by `PolicySet::to_validation_config`, see that method's
-            // doc comment). Not wired to forward verify_exists/tracker — tracked
-            // by the same Task 6.0 security-review gap as the `PolicySet` path.
-            verify_exists: false,
-            tracker: issue_trackers::TrackerConfig::default(),
+            // doc comment). Forwarded for real from the same
+            // `WorkItemPolicyConfig` the other work-item fields above already
+            // read from — no merge chain involved on this single-tier path.
+            verify_exists: pr_policies.work_item_policies.verify_exists,
+            tracker: pr_policies.work_item_policies.tracker.clone(),
             pr_size_check,
             change_type_labels: self.change_type_labels.clone(),
             wip_check,
@@ -2722,14 +2723,8 @@ impl PolicySet {
             invalid_title_label: self.title.label_if_missing.clone(),
             enforce_work_item_references: self.work_item.required,
             work_item_reference_pattern: self.work_item.pattern.clone(),
-            // TODO(Task 10 / GREEN for the Task 6.0 security-review gap):
-            // must become `self.work_item.verify_exists` /
-            // `self.work_item.tracker.clone()`. Left hardcoded here
-            // deliberately — this RED-phase struct-shape change only adds
-            // the fields; it must NOT also fix the forwarding bug the new
-            // failing tests in config_tests.rs exist to prove.
-            verify_exists: false,
-            tracker: issue_trackers::TrackerConfig::default(),
+            verify_exists: self.work_item.verify_exists,
+            tracker: self.work_item.tracker.clone(),
             missing_work_item_label: self.work_item.label_if_missing.clone(),
             pr_size_check: self.size.clone(),
             change_type_labels: Some(self.change_type_labels.clone()),
@@ -3039,9 +3034,13 @@ pub fn validate_repository_scope_patterns(
 /// `docs/spec/interfaces/issue-tracker.md` §3.7.
 ///
 /// `#[allow(dead_code)]`: not yet called from any production call site —
-/// wiring this into [`resolve_pull_request_config`]'s post-merge step is
-/// Task 6.9, out of scope for Task 6.0. Exercised directly by the unit
-/// tests in `config_tests.rs` in the meantime.
+/// wiring this into the async `check_work_item_reference` path is Task 10's
+/// responsibility, out of scope here. Task 6.9 only required the
+/// `verify_exists`/`tracker` field-reachability fix (making sure the merged
+/// `WorkItemPolicyConfig` values actually reach
+/// `CurrentPullRequestValidationConfiguration`), not this function's
+/// invocation. Exercised directly by the unit tests in `config_tests.rs` in
+/// the meantime.
 #[allow(dead_code)]
 pub(crate) fn validate_tracker_configuration(
     work_item: &WorkItemPolicyConfig,
