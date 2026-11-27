@@ -81,11 +81,12 @@
 
 use async_trait::async_trait;
 use github_bot_sdk::client::InstallationClient;
+use github_bot_sdk::error::ApiError;
 
 use crate::config::{TrackerConfig, TrackerKind};
 use crate::{
     CrossProjectHint, IssueTrackerError, IssueTrackerProvider, WorkItemReference,
-    WorkItemResolution,
+    WorkItemResolution, WorkItemState,
 };
 
 /// The zero-config default [`IssueTrackerProvider`] every repository gets
@@ -136,34 +137,95 @@ impl IssueTrackerProvider for GitHubAdapter {
         &self,
         reference: &WorkItemReference,
     ) -> Result<WorkItemResolution, IssueTrackerError> {
-        // Intentionally incomplete (TDD RED): this never actually calls
-        // `self.client`, never routes `reference.cross_project` to a
-        // different repository, and never parses `reference.key` into a
-        // numeric issue number. See `github_tests.rs` for the full
-        // adversarial/contract suite this stub is not yet expected to
-        // satisfy — GREEN must:
-        //   1. Determine the target `(owner, repo)`: `reference.cross_project`
-        //      when present (splitting its `project` field on `/`, falling
-        //      back to `Ok(WorkItemResolution::NotFound)` defensively if it
-        //      is not a well-formed `owner/repo` pair), else `self.owner`/
-        //      `self.repo`.
-        //   2. Parse `reference.key` as a `u64` issue number.
-        //   3. Call `self.client.issues().get(owner, repo, issue_number)`.
-        //   4. Map the result per issue-tracker.md §4's GitHub row and the
-        //      `ApiError` table in this module's own doc comment:
-        //      `Ok(issue)` → `issue.state.as_str()` `"open"`/`"closed"` →
-        //      `WorkItemState::Open`/`Closed`; `Err(ApiError::NotFound)` →
-        //      `Ok(WorkItemResolution::NotFound)` (not an `Err`);
-        //      `Err(ApiError::AuthenticationFailed | AuthorizationFailed)` →
-        //      `Err(IssueTrackerError::AuthenticationFailed(_))`; every other
-        //      `ApiError` variant → `Err(IssueTrackerError::RequestFailed(_))`.
-        let _ = (&self.client, &self.owner, &self.repo, reference);
-        Ok(WorkItemResolution::NotFound)
+        // 1. Determine the target (owner, repo): an explicit
+        //    `reference.cross_project` hint always wins over this adapter's
+        //    own configured default — including over a configured
+        //    `GitHubRepository` override (issue-tracker.md §5 point 5's
+        //    last sentence). A malformed hint (not a well-formed
+        //    `owner/repo` pair) is handled defensively as `NotFound` rather
+        //    than panicking or silently falling back to `self.owner`/
+        //    `self.repo`.
+        let (owner, repo): (&str, &str) = match &reference.cross_project {
+            Some(hint) => match split_owner_repo(&hint.project) {
+                Some(pair) => pair,
+                None => return Ok(WorkItemResolution::NotFound),
+            },
+            None => (self.owner.as_str(), self.repo.as_str()),
+        };
+
+        // 2. Parse the native key as the `u64` issue number the SDK's
+        //    `issues().get()` requires. A non-numeric or empty key fails
+        //    fast, without spending a network round trip — this adapter's
+        //    own design decision, not dictated by the interface spec.
+        let issue_number: u64 = match reference.key.parse() {
+            Ok(number) => number,
+            Err(_) => {
+                return Err(IssueTrackerError::RequestFailed(format!(
+                    "GitHub issue key {:?} is not a valid issue number",
+                    reference.key
+                )));
+            }
+        };
+
+        // 3. Call the shared installation credential's issues client.
+        match self.client.issues().get(owner, repo, issue_number).await {
+            // 4. Map per issue-tracker.md §4's GitHub row: `"open"`/
+            //    `"closed"` are the only two native values the SDK's
+            //    `Issue::state` ever carries.
+            Ok(issue) => match issue.state.as_str() {
+                "open" => Ok(WorkItemResolution::Found {
+                    state: WorkItemState::Open,
+                }),
+                "closed" => Ok(WorkItemResolution::Found {
+                    state: WorkItemState::Closed,
+                }),
+                other => Err(IssueTrackerError::RequestFailed(format!(
+                    "unexpected GitHub issue state: {other:?}"
+                ))),
+            },
+            Err(error) => {
+                let message = error.to_string();
+                match error {
+                    // Not an error — also covers an inaccessible
+                    // cross-project target, since a repository the
+                    // installation cannot see 404s the same way a
+                    // non-existent issue does.
+                    ApiError::NotFound => Ok(WorkItemResolution::NotFound),
+                    ApiError::AuthenticationFailed | ApiError::AuthorizationFailed => {
+                        Err(IssueTrackerError::AuthenticationFailed(message))
+                    }
+                    _ => Err(IssueTrackerError::RequestFailed(message)),
+                }
+            }
+        }
     }
 
     fn kind(&self) -> TrackerKind {
         TrackerKind::GitHub
     }
+}
+
+/// Splits a `cross_project.project` hint's `"owner/repo"` text into its two
+/// segments, defensively — used by [`GitHubAdapter::resolve`] rather than
+/// [`parse_cross_project_reference`] because the hint has already had its
+/// `#N` suffix stripped by whichever extraction pipeline produced the
+/// [`CrossProjectHint`] in the first place (Task 10's responsibility, not
+/// this module's); `parse_cross_project_reference` requires that suffix to
+/// match at all, so it is the wrong tool for this already-isolated value.
+///
+/// Returns `None` when `project` does not contain exactly one `/` separating
+/// two non-empty segments — a leading/trailing/missing/duplicated `/`,
+/// however it occurs, is rejected rather than guessed at.
+fn split_owner_repo(project: &str) -> Option<(&str, &str)> {
+    let slash_index = project.find('/')?;
+    let (owner, rest) = (&project[..slash_index], &project[slash_index + 1..]);
+    if rest.contains('/') {
+        return None;
+    }
+    if owner.is_empty() || rest.is_empty() {
+        return None;
+    }
+    Some((owner, rest))
 }
 
 /// Recognises the `owner/repo#N` cross-project reference shape — the same
@@ -182,12 +244,33 @@ impl IssueTrackerProvider for GitHubAdapter {
 /// segment is empty, or when either segment contains a character outside
 /// the permitted charset.
 pub fn parse_cross_project_reference(text: &str) -> Option<CrossProjectHint> {
-    // Intentionally incomplete (TDD RED): always rejects. See
-    // `github_tests.rs` for the Tier 1/2/3 suite this stub is not yet
-    // expected to satisfy — GREEN must implement the `owner/repo#N` match
-    // described in this function's own doc comment.
-    let _ = text;
-    None
+    // `text` must contain exactly one `#`, with at least one ASCII digit
+    // after it and nothing else.
+    let hash_index = text.find('#')?;
+    let (before_hash, after_hash) = (&text[..hash_index], &text[hash_index + 1..]);
+    if after_hash.contains('#') {
+        return None;
+    }
+    if after_hash.is_empty() || !after_hash.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    // Everything before the `#` must be a well-formed `owner/repo` pair —
+    // exactly one `/` separating two non-empty segments.
+    let (owner, repo) = split_owner_repo(before_hash)?;
+
+    let in_charset = |segment: &str| {
+        segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    };
+    if !in_charset(owner) || !in_charset(repo) {
+        return None;
+    }
+
+    Some(CrossProjectHint {
+        project: format!("{owner}/{repo}"),
+    })
 }
 
 /// Task 7.6's minimal selection path: given a repository-controlled
@@ -211,14 +294,16 @@ pub fn select_github_adapter(
     pr_owner: &str,
     pr_repo: &str,
 ) -> Option<GitHubAdapter> {
-    // Intentionally incomplete (TDD RED): always declines to select this
-    // adapter, regardless of `config`. See `github_tests.rs` for the Tier 1
-    // selection-path tests this stub is not yet expected to satisfy — GREEN
-    // must match `TrackerConfig::GitHub` and `TrackerConfig::GitHubRepository`
-    // per this function's own doc comment, returning `None` only for every
-    // other variant.
-    let _ = (config, client, pr_owner, pr_repo);
-    None
+    match config {
+        TrackerConfig::GitHub => Some(GitHubAdapter::new(client, pr_owner, pr_repo)),
+        TrackerConfig::GitHubRepository { owner, repo } => {
+            Some(GitHubAdapter::new(client, owner, repo))
+        }
+        TrackerConfig::AzureDevOps { .. }
+        | TrackerConfig::Jira { .. }
+        | TrackerConfig::GitLab { .. }
+        | TrackerConfig::Linear { .. } => None,
+    }
 }
 
 #[cfg(test)]
