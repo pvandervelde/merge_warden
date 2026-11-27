@@ -16,8 +16,12 @@
 //! replaces that placeholder with the full variant set and introduces the
 //! [`TrackerProfile`]/[`TrackerConfig`] operator/repository trust-tier split
 //! and the shared project-scoping charset validator — see the [`config`]
-//! module. Per-tracker adapters (`github`, `azure_devops`, `jira`, `gitlab`,
-//! `linear`) are introduced in later tasks (Task 7/9 onward).
+//! module. Task 5.0 adds the shared, hardened outbound-HTTP-client
+//! infrastructure every non-GitHub adapter must use — see the [`http`]
+//! module. Task 7.0 adds the `github` adapter (the zero-config default every
+//! repository gets) — see the [`github`] module. The remaining per-tracker
+//! adapters (`azure_devops`, `jira`, `gitlab`, `linear`) are introduced in
+//! Task 9 onward.
 
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
@@ -25,6 +29,7 @@
 use async_trait::async_trait;
 
 pub mod config;
+pub mod github;
 pub mod http;
 
 pub use config::{TrackerConfig, TrackerKind, TrackerProfile};

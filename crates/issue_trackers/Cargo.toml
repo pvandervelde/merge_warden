@@ -8,6 +8,16 @@ version.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+# The `github` adapter (Task 7.0, issue-tracker.md §1/§4/§5) talks to GitHub
+# exclusively through this SDK's `InstallationClient` — the same App
+# installation credential `crates/developer_platforms` already uses, reused
+# here rather than this crate rolling its own GitHub REST client. Pinned at
+# the workspace-wide version (0.2.1); see `src/github.rs` for the exact
+# `ApiError` → `IssueTrackerError`/`WorkItemResolution` mapping and the
+# documented SDK limitation (no way to inject a custom `reqwest::Client`,
+# meaning this adapter cannot independently enforce issue-tracker.md §6
+# points 2/5 the way `src/http.rs` does for the other adapters).
+github-bot-sdk = { workspace = true }
 # Hardened outbound HTTP client for the four non-GitHub adapters (Task 9) and
 # partially the GitHub adapter (Task 7, points 2/4/5 only) — see
 # `src/http.rs` (Task 5.0, issue-tracker.md §6).
@@ -37,6 +47,18 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "time"] }
 
 [dev-dependencies]
+# Test-only JSON construction for GitHub REST API response fixtures
+# (`github_tests.rs`) — a normal (non-dev) dependency of the workspace
+# already via `serde_json = "1.0"` at the root.
+serde_json = { workspace = true }
+# `AuthenticationProvider` test double construction needs timestamps for
+# `JsonWebToken`/`InstallationToken` expiry fields (`github_tests.rs`),
+# mirroring `crates/developer_platforms`'s own test double.
+chrono = { workspace = true }
 proptest = "=1.12.0"
 tokio = { workspace = true, features = ["full"] }
 toml = { workspace = true }
+# Declarative mock HTTP server for the `github` adapter's contract tests
+# (`github_tests.rs`) — pinned at the exact version already used by
+# `crates/developer_platforms` (`=0.6.5`) so both crates stay in lockstep.
+wiremock = "=0.6.5"

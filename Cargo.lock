@@ -2887,12 +2887,16 @@ name = "merge_warden_issue_trackers"
 version = "0.7.4"
 dependencies = [
  "async-trait",
+ "chrono",
+ "github-bot-sdk",
  "proptest",
  "reqwest 0.13.5",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "wiremock",
 ]
 
 [[package]]
