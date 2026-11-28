@@ -49,7 +49,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::config::{TrackerKind, TrackerProfile};
-use crate::http::{build_hardened_client, send_and_read_capped};
+use crate::http::{build_hardened_client, build_url_with_path_segments, send_and_read_capped};
 use crate::{
     IssueTrackerError, IssueTrackerProvider, WorkItemReference, WorkItemResolution, WorkItemState,
 };
@@ -233,29 +233,17 @@ pub fn map_state_category(category: &str) -> Option<WorkItemState> {
     }
 }
 
-/// Builds `{base_url}/{segments joined by '/'}?api-version={API_VERSION}`,
-/// percent-encoding every path segment via `reqwest::Url`'s
-/// `.path_segments_mut()` — covers both this adapter's `organization`/
-/// `project` scoping identifiers (defensive hygiene, per their doc comments
-/// on [`AzureDevOpsAdapter`]) and the work-item key / work-item-type name,
-/// the latter of which can contain characters (e.g. a space in `"User
-/// Story"`) that must not reach the wire literally.
+/// Builds `{base_url}/{segments joined by '/'}?api-version={API_VERSION}` —
+/// this adapter's thin, `api-version`-appending wrapper around
+/// [`crate::http::build_url_with_path_segments`] (the shared, percent-encoding
+/// path-segment builder every `base_url`-bearing adapter uses). Covers both
+/// this adapter's `organization`/`project` scoping identifiers (defensive
+/// hygiene, per their doc comments on [`AzureDevOpsAdapter`]) and the
+/// work-item key / work-item-type name, the latter of which can contain
+/// characters (e.g. a space in `"User Story"`) that must not reach the wire
+/// literally.
 fn build_request_url(base_url: &str, segments: &[&str]) -> Result<reqwest::Url, IssueTrackerError> {
-    let mut url = reqwest::Url::parse(base_url).map_err(|err| {
-        IssueTrackerError::InvalidConfiguration(format!(
-            "tracker profile base_url {base_url:?} is not a valid URL: {err}"
-        ))
-    })?;
-    {
-        let mut path_segments = url.path_segments_mut().map_err(|()| {
-            IssueTrackerError::InvalidConfiguration(format!(
-                "tracker profile base_url {base_url:?} cannot be used as a base for a relative path"
-            ))
-        })?;
-        for segment in segments {
-            path_segments.push(segment);
-        }
-    }
+    let mut url = build_url_with_path_segments(base_url, segments)?;
     url.query_pairs_mut()
         .append_pair("api-version", API_VERSION);
     Ok(url)
@@ -267,6 +255,40 @@ fn build_request_url(base_url: &str, segments: &[&str]) -> Result<reqwest::Url, 
 /// calls, since either can fail authentication independently.
 fn is_authentication_failure(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
+}
+
+/// Shared tail of [`AzureDevOpsAdapter::resolve`]'s two sequential calls,
+/// once each call's own, disagreeing 404 handling has already been applied
+/// by the caller (the work-item call maps 404 to `Ok(WorkItemResolution::NotFound)`
+/// before reaching this function at all; the work-item-type call does not —
+/// see the inline comment at that call site): checks `response.status` for
+/// an authentication failure (401/403 → [`IssueTrackerError::AuthenticationFailed`],
+/// naming `request_name` in the message) or any other non-2xx
+/// (→ [`IssueTrackerError::RequestFailed`]), then deserializes `response.body`
+/// as `T` (parse failure → `RequestFailed` as well). `request_name` (e.g.
+/// `"work-item"` / `"work-item-type"`) is interpolated into every error
+/// message so a caller can tell which of the two calls failed.
+fn parse_tracker_response<T: serde::de::DeserializeOwned>(
+    response: crate::http::CappedResponse,
+    request_name: &str,
+) -> Result<T, IssueTrackerError> {
+    if is_authentication_failure(response.status) {
+        return Err(IssueTrackerError::AuthenticationFailed(format!(
+            "azure devops rejected the credential for the {request_name} request (status {})",
+            response.status
+        )));
+    }
+    if !response.status.is_success() {
+        return Err(IssueTrackerError::RequestFailed(format!(
+            "azure devops {request_name} request failed with status {}",
+            response.status
+        )));
+    }
+    serde_json::from_slice(&response.body).map_err(|err| {
+        IssueTrackerError::RequestFailed(format!(
+            "failed to parse azure devops {request_name} response: {err}"
+        ))
+    })
 }
 
 #[async_trait]
@@ -310,24 +332,7 @@ impl IssueTrackerProvider for AzureDevOpsAdapter {
         if work_item_response.status == reqwest::StatusCode::NOT_FOUND {
             return Ok(WorkItemResolution::NotFound);
         }
-        if is_authentication_failure(work_item_response.status) {
-            return Err(IssueTrackerError::AuthenticationFailed(format!(
-                "azure devops rejected the credential for the work-item request (status {})",
-                work_item_response.status
-            )));
-        }
-        if !work_item_response.status.is_success() {
-            return Err(IssueTrackerError::RequestFailed(format!(
-                "azure devops work-item request failed with status {}",
-                work_item_response.status
-            )));
-        }
-        let work_item: WorkItemResponse = serde_json::from_slice(&work_item_response.body)
-            .map_err(|err| {
-                IssueTrackerError::RequestFailed(format!(
-                    "failed to parse azure devops work-item response: {err}"
-                ))
-            })?;
+        let work_item: WorkItemResponse = parse_tracker_response(work_item_response, "work-item")?;
 
         let work_item_type_url = build_request_url(
             &self.base_url,
@@ -347,28 +352,13 @@ impl IssueTrackerProvider for AzureDevOpsAdapter {
         )
         .await?;
 
-        if is_authentication_failure(work_item_type_response.status) {
-            return Err(IssueTrackerError::AuthenticationFailed(format!(
-                "azure devops rejected the credential for the work-item-type request (status {})",
-                work_item_type_response.status
-            )));
-        }
-        // Deliberately NOT mapped to `NotFound` for a 404 here: the work
-        // item itself was already found by the first call, so a missing
-        // work-item-type is an infrastructure anomaly, not "work item not
-        // found".
-        if !work_item_type_response.status.is_success() {
-            return Err(IssueTrackerError::RequestFailed(format!(
-                "azure devops work-item-type request failed with status {}",
-                work_item_type_response.status
-            )));
-        }
+        // Deliberately NOT mapped to `NotFound` for a 404 here (so
+        // `parse_tracker_response` is left to turn it into an ordinary
+        // `RequestFailed` non-success status, below): the work item itself
+        // was already found by the first call, so a missing work-item-type
+        // is an infrastructure anomaly, not "work item not found".
         let work_item_type: WorkItemTypeResponse =
-            serde_json::from_slice(&work_item_type_response.body).map_err(|err| {
-                IssueTrackerError::RequestFailed(format!(
-                    "failed to parse azure devops work-item-type response: {err}"
-                ))
-            })?;
+            parse_tracker_response(work_item_type_response, "work-item-type")?;
 
         let category = work_item_type
             .states

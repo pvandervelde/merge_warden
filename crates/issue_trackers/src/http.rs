@@ -428,6 +428,43 @@ pub(crate) fn build_client_with_hardening(
     })
 }
 
+/// Builds `base_url` with `segments` appended as percent-encoded path
+/// segments, via `reqwest::Url`'s `.path_segments_mut()` — the shared
+/// mechanism every `base_url`-bearing adapter in this crate uses to build a
+/// `{base_url}/{segments joined by '/'}`-shaped request URL from path
+/// components that may contain characters (e.g. a space in an Azure DevOps
+/// work-item-type name) which must not reach the wire literally. Introduced
+/// in Task 9.1 alongside the `azure_devops` adapter, the first consumer; any
+/// future adapter building a path-segment-shaped URL from its own `base_url`
+/// should call this rather than re-deriving the same `Url::parse` +
+/// `path_segments_mut` dance.
+///
+/// Deliberately does not append any query parameters — a tracker-specific
+/// concern (e.g. Azure DevOps's fixed `api-version` parameter) each caller
+/// layers on top of the `reqwest::Url` this function returns, since not
+/// every tracker's request shape needs one.
+pub fn build_url_with_path_segments(
+    base_url: &str,
+    segments: &[&str],
+) -> Result<reqwest::Url, IssueTrackerError> {
+    let mut url = reqwest::Url::parse(base_url).map_err(|err| {
+        IssueTrackerError::InvalidConfiguration(format!(
+            "base_url {base_url:?} is not a valid URL: {err}"
+        ))
+    })?;
+    {
+        let mut path_segments = url.path_segments_mut().map_err(|()| {
+            IssueTrackerError::InvalidConfiguration(format!(
+                "base_url {base_url:?} cannot be used as a base for a relative path"
+            ))
+        })?;
+        for segment in segments {
+            path_segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+
 /// Executes `request`, reading its response body under
 /// [`MAX_RESPONSE_BODY_BYTES`] (§6 point 5). The only sanctioned way an
 /// adapter in this crate consumes a tracker response body — calling

@@ -1290,6 +1290,69 @@ async fn test_revalidate_redirect_target_rejects_a_malformed_location() {
 }
 
 // ---------------------------------------------------------------------------
+// Tier 2: build_url_with_path_segments (shared path-segment URL builder,
+// extracted from the `azure_devops` adapter in Task 9.1's Refactor pass —
+// see docs/catalog.md's `build_url_with_path_segments` entry)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_build_url_with_path_segments_joins_segments_in_order() {
+    let url = build_url_with_path_segments(
+        "https://dev.azure.com",
+        &["my-org", "my-project", "_apis", "wit", "workitems", "42"],
+    )
+    .expect("valid base_url and segments");
+
+    assert_eq!(
+        url.as_str(),
+        "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/42"
+    );
+}
+
+#[test]
+fn test_build_url_with_path_segments_percent_encodes_a_segment_containing_a_space() {
+    let url = build_url_with_path_segments("https://dev.azure.com", &["User Story"])
+        .expect("valid base_url and segments");
+
+    assert_eq!(url.as_str(), "https://dev.azure.com/User%20Story");
+}
+
+#[test]
+fn test_build_url_with_path_segments_never_appends_a_query_parameter() {
+    let url = build_url_with_path_segments("https://dev.azure.com", &["a", "b"])
+        .expect("valid base_url and segments");
+
+    assert!(url.query().is_none());
+}
+
+#[test]
+fn test_build_url_with_path_segments_rejects_a_malformed_base_url() {
+    let result = build_url_with_path_segments("not a url at all", &["a"]);
+
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_build_url_with_path_segments_rejects_a_base_url_that_cannot_take_a_relative_path() {
+    // A `data:` URL (opaque, non-"special" scheme) has no path-segment
+    // structure for `path_segments_mut` to extend — the same failure mode
+    // `AzureDevOpsAdapter::new`'s own https-only check already guards
+    // against at config-validation time, but this function fails safely on
+    // its own regardless of that upstream check.
+    let result = build_url_with_path_segments("data:text/plain,hello", &["a"]);
+
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_build_url_with_path_segments_with_no_segments_leaves_base_url_unchanged() {
+    let url = build_url_with_path_segments("https://dev.azure.com/", &[])
+        .expect("valid base_url and empty segment list");
+
+    assert_eq!(url.as_str(), "https://dev.azure.com/");
+}
+
+// ---------------------------------------------------------------------------
 // Tier 3: property-based tests
 // ---------------------------------------------------------------------------
 
