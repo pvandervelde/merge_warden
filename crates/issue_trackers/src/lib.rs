@@ -19,19 +19,22 @@
 //! module. Task 5.0 adds the shared, hardened outbound-HTTP-client
 //! infrastructure every non-GitHub adapter must use — see the [`http`]
 //! module. Task 7.0 adds the `github` adapter (the zero-config default every
-//! repository gets) — see the [`github`] module. The remaining per-tracker
-//! adapters (`azure_devops`, `jira`, `gitlab`, `linear`) are introduced in
-//! Task 9 onward. Task 8.0 adds the non-GitHub provider factory (see
-//! [`factory`]) and the fixed-TTL [`cache::WorkItemResolutionCache`] that
-//! `core` consumes once per resolved `WorkItemReference` (issue-tracker.md
-//! §7/§8) — see those modules' own doc comments for the exact placement
-//! rationale.
+//! repository gets) — see the [`github`] module. Task 8.0 adds the
+//! non-GitHub provider factory (see [`factory`]) and the fixed-TTL
+//! [`cache::WorkItemResolutionCache`] that `core` consumes once per resolved
+//! `WorkItemReference` (issue-tracker.md §7/§8) — see those modules' own doc
+//! comments for the exact placement rationale. Task 9.1 adds the
+//! `azure_devops` adapter — see the [`azure_devops`] module — establishing
+//! the [`http::build_hardened_client`]/[`http::send_and_read_capped`] wiring
+//! pattern the remaining per-tracker adapters (`jira`, `gitlab`, `linear`)
+//! are expected to follow in Tasks 9.2-9.4.
 
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
 
 use async_trait::async_trait;
 
+pub mod azure_devops;
 pub mod cache;
 pub mod config;
 pub mod factory;
