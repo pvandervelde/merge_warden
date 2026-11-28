@@ -111,10 +111,43 @@ impl WorkItemResolutionCache {
         provider: &dyn IssueTrackerProvider,
         reference: &WorkItemReference,
     ) -> Result<WorkItemResolution, IssueTrackerError> {
-        let _ = tracker_identity;
-        let _ = provider;
-        let _ = reference;
-        todo!("Task 8.2 GREEN: check entries for a live hit, else call provider.resolve and cache only Ok")
+        let key = (tracker_identity.to_string(), reference.clone());
+
+        // Scoped so the lock is released before the `.await` below --
+        // holding a `std::sync::Mutex` guard across an await point would
+        // block the executor thread for the lock's entire lifetime.
+        {
+            // Recover from a poisoned mutex rather than propagating the
+            // panic, same rationale as `CompiledPatternCache` (ADR-006):
+            // this cache holds only immutable, already-computed resolution
+            // values, so no invariant depends on the lock's critical
+            // section having completed cleanly.
+            let entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = entries.get(&key) {
+                if entry.cached_at.elapsed() < self.ttl {
+                    return Ok(entry.resolution.clone());
+                }
+            }
+        }
+
+        let resolution = provider.resolve(reference).await?;
+
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.insert(
+            key,
+            CacheEntry {
+                cached_at: Instant::now(),
+                resolution: resolution.clone(),
+            },
+        );
+
+        Ok(resolution)
     }
 }
 

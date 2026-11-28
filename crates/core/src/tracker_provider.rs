@@ -39,10 +39,11 @@
 
 use std::collections::HashMap;
 
+use crate::config::MAX_WORK_ITEM_REFERENCES_PER_EVENT;
 use crate::issue_tracking as issue_trackers;
 use issue_trackers::{
-    IssueTrackerError, IssueTrackerProvider, TrackerConfig, TrackerProfile, WorkItemReference,
-    WorkItemResolution,
+    IssueTrackerError, IssueTrackerProvider, TrackerConfig, TrackerKind, TrackerProfile,
+    WorkItemReference, WorkItemResolution,
 };
 
 /// Wrapper solely so `#[derive(Debug)]` on
@@ -53,7 +54,18 @@ use issue_trackers::{
 /// type exists purely as that workaround and is never inspected for its
 /// wrapped value's actual content; it is `pub(crate)` because it is an
 /// internal `MergeWarden` field's type, not part of this crate's public API.
-pub(crate) struct OpaqueGitHubTrackerProvider(pub(crate) Box<dyn IssueTrackerProvider>);
+///
+/// `#[allow(dead_code)]` on the wrapped field: nothing in non-test
+/// production code reads `.0` yet, because feeding it into
+/// [`resolve_tracker_provider`] from `MergeWarden::process_pull_request` is
+/// `core::checks::check_work_item_reference`'s job (Task 10, not this
+/// module's) — identical, deliberately-deferred shape to
+/// `crate::config::validate_tracker_configuration`'s own
+/// `#[allow(dead_code)]`. The field itself is exercised directly by this
+/// module's own tests (`tracker_provider_tests.rs`).
+pub(crate) struct OpaqueGitHubTrackerProvider(
+    #[allow(dead_code)] pub(crate) Box<dyn IssueTrackerProvider>,
+);
 
 impl std::fmt::Debug for OpaqueGitHubTrackerProvider {
     /// Always prints a fixed placeholder — the wrapped provider's actual
@@ -134,10 +146,24 @@ pub fn resolve_tracker_provider<'a>(
     profiles: &HashMap<String, TrackerProfile>,
     github_default: Option<&'a dyn IssueTrackerProvider>,
 ) -> Result<ResolvedTrackerProvider<'a>, IssueTrackerError> {
-    let _ = tracker;
-    let _ = profiles;
-    let _ = github_default;
-    todo!("Task 8.1 GREEN: dispatch per tracker.kind() per this function's doc comment")
+    if tracker.kind() == TrackerKind::GitHub {
+        return github_default
+            .map(ResolvedTrackerProvider::GitHubDefault)
+            .ok_or_else(|| {
+                IssueTrackerError::InvalidConfiguration(
+                    "no GitHub tracker provider configured".to_string(),
+                )
+            });
+    }
+
+    match issue_trackers::factory::build_non_github_provider(tracker, profiles) {
+        Some(Ok(provider)) => Ok(ResolvedTrackerProvider::NonGitHub(provider)),
+        Some(Err(err)) => Err(err),
+        None => Err(IssueTrackerError::InvalidConfiguration(format!(
+            "no non-GitHub provider factory recognised tracker kind {:?}",
+            tracker.kind()
+        ))),
+    }
 }
 
 /// One [`WorkItemReference`] from a single PR event, tagged with whether
@@ -191,8 +217,17 @@ impl CappedReference {
 /// ordering in an undocumented way. Calling this function twice with the
 /// same input slice always produces the same output.
 pub fn cap_work_item_references(references: &[WorkItemReference]) -> Vec<CappedReference> {
-    let _ = references;
-    todo!("Task 8.3 GREEN: keep the first MAX_WORK_ITEM_REFERENCES_PER_EVENT as ToResolve, cap the rest")
+    references
+        .iter()
+        .enumerate()
+        .map(|(index, reference)| {
+            if index < MAX_WORK_ITEM_REFERENCES_PER_EVENT {
+                CappedReference::ToResolve(reference.clone())
+            } else {
+                CappedReference::PreResolvedNotFound(reference.clone())
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

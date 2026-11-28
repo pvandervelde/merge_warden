@@ -62,9 +62,21 @@ pub fn build_non_github_provider(
     config: &TrackerConfig,
     profiles: &HashMap<String, TrackerProfile>,
 ) -> Option<Result<Box<dyn IssueTrackerProvider>, IssueTrackerError>> {
+    // Task 9 will need `profiles` to resolve the named profile into a real
+    // adapter's connection details; today's placeholder arms don't inspect
+    // it yet (see the module doc comment), but it is already threaded
+    // through so Task 9's landing only has to change this function's body.
     let _ = profiles;
-    let _ = config;
-    todo!("Task 8.1 GREEN: dispatch per TrackerConfig variant per this module's doc comment")
+
+    match config {
+        TrackerConfig::GitHub | TrackerConfig::GitHubRepository { .. } => None,
+        TrackerConfig::AzureDevOps { .. }
+        | TrackerConfig::Jira { .. }
+        | TrackerConfig::GitLab { .. }
+        | TrackerConfig::Linear { .. } => Some(Err(IssueTrackerError::RequestFailed(
+            "adapter not yet implemented".to_string(),
+        ))),
+    }
 }
 
 #[cfg(test)]
