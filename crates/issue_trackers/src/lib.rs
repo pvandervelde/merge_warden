@@ -27,7 +27,9 @@
 //! `azure_devops` adapter — see the [`azure_devops`] module — establishing
 //! the [`http::build_hardened_client`]/[`http::send_and_read_capped`] wiring
 //! pattern the remaining per-tracker adapters (`jira`, `gitlab`, `linear`)
-//! are expected to follow in Tasks 9.2-9.4.
+//! are expected to follow in Tasks 9.2-9.4. Task 9.2 adds the `jira` adapter
+//! — see the [`jira`] module — a simpler, single-HTTP-call consumer of the
+//! same wiring pattern.
 
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
@@ -40,6 +42,7 @@ pub mod config;
 pub mod factory;
 pub mod github;
 pub mod http;
+pub mod jira;
 
 pub use config::{TrackerConfig, TrackerKind, TrackerProfile};
 
