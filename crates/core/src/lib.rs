@@ -96,12 +96,22 @@ use errors::MergeWardenError;
 use serde::Deserialize;
 use tracing::{debug, error, info, instrument, warn};
 
+use tracker_provider::OpaqueGitHubTrackerProvider;
+
 /// Tracker-agnostic issue-tracker abstraction (ADR-007), re-exported from
 /// `merge_warden_issue_trackers`.
 pub mod issue_tracking;
 
 pub mod labels;
 pub mod size;
+
+/// Tracker-provider factory dispatch, the per-event reference-count cap, and
+/// the `MergeWarden`-side GitHub-default-provider plumbing (Task 8.0 of the
+/// issue-tracker abstraction, ADR-007 /
+/// `docs/spec/interfaces/issue-tracker.md` §7/§10). See that module's own doc
+/// comment for why `core` never constructs a concrete GitHub adapter itself.
+pub mod tracker_provider;
+
 pub mod validation_result;
 
 #[cfg(test)]
@@ -262,6 +272,21 @@ pub struct MergeWarden<P: PullRequestProvider + std::fmt::Debug> {
     /// updates back to pull requests. When `None`, `propagate_issue_metadata` is
     /// skipped regardless of the `issue_propagation` config flags.
     issue_provider: Option<Box<dyn IssueMetadataProvider>>,
+
+    /// The pre-built default GitHub `IssueTrackerProvider` for this instance,
+    /// used when `self.config.tracker` resolves to `TrackerKind::GitHub`
+    /// (`verify_exists`, ADR-007). `None` until
+    /// [`Self::with_github_tracker_provider`] is called — set at most once,
+    /// by whoever constructs this `MergeWarden` (identical trust-boundary
+    /// shape to `issue_provider` above), because each instance is already
+    /// scoped to one repository/PR context for its whole lifetime. See
+    /// [`tracker_provider::resolve_tracker_provider`] for why `core` never
+    /// constructs a `GitHubAdapter` directly, and
+    /// [`OpaqueGitHubTrackerProvider`] for why this field is not simply
+    /// `Option<Box<dyn IssueTrackerProvider>>` (that trait has no `Debug`
+    /// supertrait, unlike `IssueMetadataProvider`, which would otherwise
+    /// break this struct's `#[derive(Debug)]`).
+    github_tracker_provider: Option<OpaqueGitHubTrackerProvider>,
 
     /// Recipient for validation-duration and bypass-activation metrics.
     /// Defaults to [`NoopMetricsRecorder`]; see [`Self::with_metrics_recorder`].
@@ -1933,6 +1958,7 @@ Please update the PR body to include a valid work item reference."#
             provider,
             config: CurrentPullRequestValidationConfiguration::default(),
             issue_provider: None,
+            github_tracker_provider: None,
             metrics_recorder: Arc::new(NoopMetricsRecorder),
         }
     }
@@ -3021,6 +3047,7 @@ Please update the PR body to include a valid work item reference."#
             provider,
             config,
             issue_provider: None,
+            github_tracker_provider: None,
             metrics_recorder: Arc::new(NoopMetricsRecorder),
         }
     }
@@ -3046,6 +3073,58 @@ Please update the PR body to include a valid work item reference."#
     /// [`propagate_issue_metadata`]: MergeWarden::propagate_issue_metadata
     pub fn with_issue_provider(mut self, provider: Box<dyn IssueMetadataProvider>) -> Self {
         self.issue_provider = Some(provider);
+        self
+    }
+
+    /// Attaches the default GitHub [`IssueTrackerProvider`](merge_warden_issue_trackers::IssueTrackerProvider)
+    /// used when `self.config.tracker` resolves to `TrackerKind::GitHub`
+    /// (Task 8.1, ADR-007 `verify_exists`).
+    ///
+    /// # Why a builder method rather than `core` constructing the adapter
+    ///
+    /// `core` must never import a concrete tracker SDK type
+    /// (`docs/spec/interfaces/issue-tracker.md` §7's dependency map; see the
+    /// binding precedent `with_issue_provider` above, which this method
+    /// deliberately mirrors). The `github` adapter needs a live
+    /// `github_bot_sdk::InstallationClient` to do anything —
+    /// `merge_warden_issue_trackers::github::GitHubAdapter` is the only type
+    /// that can construct one correctly, and only the caller that already
+    /// holds that client (the same caller that already calls
+    /// `merge_warden_issue_trackers::github::select_github_adapter` today)
+    /// can build it. That caller calls this method once, after constructing
+    /// the adapter itself, exactly the way `with_issue_provider` is already
+    /// used for `IssueMetadataProvider`.
+    ///
+    /// # Why "once per instance" rather than a factory closure
+    ///
+    /// A `MergeWarden` instance is already scoped to a single repository/PR
+    /// context for its entire lifetime (`process_pull_request` is called
+    /// against the same `repo_owner`/`repo_name` every time for a given
+    /// instance in practice), so the GitHub-default `(owner, repo)` pair
+    /// never changes mid-instance. A pre-built provider, set once, is
+    /// therefore sufficient — there is no need for `core` to hold a
+    /// closure/factory trait object it would invoke later with fresh
+    /// arguments, which would add an abstraction this call site never
+    /// exercises differently. See
+    /// [`tracker_provider::resolve_tracker_provider`] for how this stored
+    /// provider is combined with
+    /// [`merge_warden_issue_trackers::factory::build_non_github_provider`]
+    /// to resolve the correct provider for an arbitrary `TrackerConfig`.
+    ///
+    /// # Arguments
+    ///
+    /// * `provider` - A boxed `IssueTrackerProvider` already configured for
+    ///   the PR's own repository (or a `TrackerConfig::GitHubRepository`
+    ///   override), via `select_github_adapter`.
+    ///
+    /// # Returns
+    ///
+    /// The updated `MergeWarden` instance (builder pattern).
+    pub fn with_github_tracker_provider(
+        mut self,
+        provider: Box<dyn merge_warden_issue_trackers::IssueTrackerProvider>,
+    ) -> Self {
+        self.github_tracker_provider = Some(OpaqueGitHubTrackerProvider(provider));
         self
     }
 

@@ -21,14 +21,20 @@
 //! module. Task 7.0 adds the `github` adapter (the zero-config default every
 //! repository gets) — see the [`github`] module. The remaining per-tracker
 //! adapters (`azure_devops`, `jira`, `gitlab`, `linear`) are introduced in
-//! Task 9 onward.
+//! Task 9 onward. Task 8.0 adds the non-GitHub provider factory (see
+//! [`factory`]) and the fixed-TTL [`cache::WorkItemResolutionCache`] that
+//! `core` consumes once per resolved `WorkItemReference` (issue-tracker.md
+//! §7/§8) — see those modules' own doc comments for the exact placement
+//! rationale.
 
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
 
 use async_trait::async_trait;
 
+pub mod cache;
 pub mod config;
+pub mod factory;
 pub mod github;
 pub mod http;
 
@@ -43,7 +49,13 @@ pub use config::{TrackerConfig, TrackerKind, TrackerProfile};
 /// closing keywords. `WorkItemReference` carries whatever the configured
 /// tracker's reference syntax implies, which may or may not include
 /// cross-project information.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Derives `Hash` (Task 8.0, added alongside the pre-existing `Eq`) so a
+/// `(tracker_identity, WorkItemReference)` pair can key a
+/// [`cache::WorkItemResolutionCache`] entry directly in a `HashMap` — no
+/// other part of this crate's contract needed hashing before the cache
+/// existed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkItemReference {
     /// Tracker-native key, exactly as it should be looked up — e.g. `"123"`
     /// for GitHub/GitLab, `"456"` for Azure DevOps, `"PROJ-789"` for Jira,
@@ -67,7 +79,11 @@ pub struct WorkItemReference {
 
 /// Coordinates of a different repository/project than the one the PR lives
 /// in, parsed from the reference text itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Derives `Hash` (Task 8.0) for the same reason as [`WorkItemReference`]
+/// above: `Option<CrossProjectHint>` is a field of a type that must be
+/// hashable to key a [`cache::WorkItemResolutionCache`] entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CrossProjectHint {
     /// Tracker-specific project/repository identifier, e.g. `"owner/repo"`
     /// for GitHub/GitLab.
