@@ -113,11 +113,29 @@ impl AzureDevOpsAdapter {
         organization: impl Into<String>,
         project: impl Into<String>,
     ) -> Result<Self, IssueTrackerError> {
-        let _ = profile;
-        let _ = build_hardened_client;
-        let _ = organization;
-        let _ = project;
-        todo!("Task 9.1 implementation — see azure_devops_tests.rs for the full contract")
+        let (base_url, auth_token_env) = match profile {
+            TrackerProfile::AzureDevOps {
+                base_url,
+                auth_token_env,
+            } => (base_url.clone(), auth_token_env.clone()),
+            other => {
+                return Err(IssueTrackerError::InvalidConfiguration(format!(
+                    "AzureDevOpsAdapter requires a TrackerProfile::AzureDevOps profile, got {:?}",
+                    other.kind()
+                )))
+            }
+        };
+        // build_hardened_client re-validates the https-only requirement and
+        // installs the DNS-rebinding-safe resolver (§6, full checklist) — the
+        // only production path that ever builds this adapter's client.
+        let client = build_hardened_client(profile)?;
+        Ok(Self {
+            client,
+            base_url,
+            organization: organization.into(),
+            project: project.into(),
+            auth_token_env,
+        })
     }
 
     /// Test-only constructor that injects an already-built `client` and
@@ -154,12 +172,7 @@ impl AzureDevOpsAdapter {
 
 /// Azure DevOps work-item response shape (first call) — only the fields this
 /// adapter actually consumes.
-///
-/// `#[allow(dead_code)]`: not yet read anywhere — `resolve`'s body is still
-/// `todo!()` pending Task 9.1's real implementation. The real implementation
-/// is expected to remove this attribute along with the stub.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct WorkItemResponse {
     /// `fields` sub-object, carrying `System.WorkItemType` and `System.State`.
     fields: WorkItemFields,
@@ -167,7 +180,6 @@ struct WorkItemResponse {
 
 /// The two `fields.*` entries [`WorkItemResponse`] needs.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct WorkItemFields {
     /// `System.WorkItemType` — the process-template work-item type name
     /// (e.g. `"User Story"`), used to build the second call's URL.
@@ -183,7 +195,6 @@ struct WorkItemFields {
 /// Azure DevOps work-item-type response shape (second call) — only the
 /// fields this adapter actually consumes.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct WorkItemTypeResponse {
     /// Every state this work-item type's process template defines, each
     /// carrying the category [`map_state_category`] needs.
@@ -192,7 +203,6 @@ struct WorkItemTypeResponse {
 
 /// A single entry of [`WorkItemTypeResponse::states`].
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct WorkItemTypeState {
     /// The state's display name (e.g. `"Active"`) — matched against
     /// [`WorkItemFields::state`].
@@ -216,8 +226,47 @@ struct WorkItemTypeState {
 /// Pure and synchronous specifically so it can be exhaustively unit- and
 /// property-tested without any HTTP mocking (`azure_devops_tests.rs`).
 pub fn map_state_category(category: &str) -> Option<WorkItemState> {
-    let _ = category;
-    todo!("Task 9.1 implementation — see azure_devops_tests.rs for the full category table")
+    match category {
+        "Proposed" | "InProgress" => Some(WorkItemState::Open),
+        "Resolved" | "Completed" | "Removed" => Some(WorkItemState::Closed),
+        _ => None,
+    }
+}
+
+/// Builds `{base_url}/{segments joined by '/'}?api-version={API_VERSION}`,
+/// percent-encoding every path segment via `reqwest::Url`'s
+/// `.path_segments_mut()` — covers both this adapter's `organization`/
+/// `project` scoping identifiers (defensive hygiene, per their doc comments
+/// on [`AzureDevOpsAdapter`]) and the work-item key / work-item-type name,
+/// the latter of which can contain characters (e.g. a space in `"User
+/// Story"`) that must not reach the wire literally.
+fn build_request_url(base_url: &str, segments: &[&str]) -> Result<reqwest::Url, IssueTrackerError> {
+    let mut url = reqwest::Url::parse(base_url).map_err(|err| {
+        IssueTrackerError::InvalidConfiguration(format!(
+            "tracker profile base_url {base_url:?} is not a valid URL: {err}"
+        ))
+    })?;
+    {
+        let mut path_segments = url.path_segments_mut().map_err(|()| {
+            IssueTrackerError::InvalidConfiguration(format!(
+                "tracker profile base_url {base_url:?} cannot be used as a base for a relative path"
+            ))
+        })?;
+        for segment in segments {
+            path_segments.push(segment);
+        }
+    }
+    url.query_pairs_mut()
+        .append_pair("api-version", API_VERSION);
+    Ok(url)
+}
+
+/// Returns `true` iff `status` is Azure DevOps's signal that the presented
+/// credential was rejected (expired/invalid PAT, insufficient scope) —
+/// shared between both of [`AzureDevOpsAdapter::resolve`]'s sequential
+/// calls, since either can fail authentication independently.
+fn is_authentication_failure(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
 }
 
 #[async_trait]
@@ -226,15 +275,120 @@ impl IssueTrackerProvider for AzureDevOpsAdapter {
         &self,
         reference: &WorkItemReference,
     ) -> Result<WorkItemResolution, IssueTrackerError> {
-        let _ = reference;
-        let _ = &self.client;
-        let _ = &self.base_url;
-        let _ = &self.organization;
-        let _ = &self.project;
-        let _ = &self.auth_token_env;
-        let _ = send_and_read_capped;
-        let _ = API_VERSION;
-        todo!("Task 9.1 implementation — see azure_devops_tests.rs for the full contract")
+        // Defensive cross-project backstop (issue-tracker.md §5 point 4):
+        // Azure DevOps has no cross-project reference concept, so a
+        // `cross_project: Some(_)` reference must never reach the network —
+        // never a panic, never a silent fallback to this adapter's own
+        // `organization`/`project`.
+        if reference.cross_project.is_some() {
+            return Ok(WorkItemResolution::NotFound);
+        }
+
+        // The PAT is read fresh on every call — never cached on `self`,
+        // never logged, never embedded in any error message.
+        let pat = std::env::var(&self.auth_token_env).map_err(|_| {
+            IssueTrackerError::InvalidConfiguration(format!(
+                "environment variable {:?} (this Azure DevOps profile's auth_token_env) is not set",
+                self.auth_token_env
+            ))
+        })?;
+
+        let work_item_url = build_request_url(
+            &self.base_url,
+            &[
+                &self.organization,
+                &self.project,
+                "_apis",
+                "wit",
+                "workitems",
+                &reference.key,
+            ],
+        )?;
+        let work_item_response =
+            send_and_read_capped(self.client.get(work_item_url).basic_auth("", Some(&pat))).await?;
+
+        if work_item_response.status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(WorkItemResolution::NotFound);
+        }
+        if is_authentication_failure(work_item_response.status) {
+            return Err(IssueTrackerError::AuthenticationFailed(format!(
+                "azure devops rejected the credential for the work-item request (status {})",
+                work_item_response.status
+            )));
+        }
+        if !work_item_response.status.is_success() {
+            return Err(IssueTrackerError::RequestFailed(format!(
+                "azure devops work-item request failed with status {}",
+                work_item_response.status
+            )));
+        }
+        let work_item: WorkItemResponse = serde_json::from_slice(&work_item_response.body)
+            .map_err(|err| {
+                IssueTrackerError::RequestFailed(format!(
+                    "failed to parse azure devops work-item response: {err}"
+                ))
+            })?;
+
+        let work_item_type_url = build_request_url(
+            &self.base_url,
+            &[
+                &self.organization,
+                &self.project,
+                "_apis",
+                "wit",
+                "workitemtypes",
+                &work_item.fields.work_item_type,
+            ],
+        )?;
+        let work_item_type_response = send_and_read_capped(
+            self.client
+                .get(work_item_type_url)
+                .basic_auth("", Some(&pat)),
+        )
+        .await?;
+
+        if is_authentication_failure(work_item_type_response.status) {
+            return Err(IssueTrackerError::AuthenticationFailed(format!(
+                "azure devops rejected the credential for the work-item-type request (status {})",
+                work_item_type_response.status
+            )));
+        }
+        // Deliberately NOT mapped to `NotFound` for a 404 here: the work
+        // item itself was already found by the first call, so a missing
+        // work-item-type is an infrastructure anomaly, not "work item not
+        // found".
+        if !work_item_type_response.status.is_success() {
+            return Err(IssueTrackerError::RequestFailed(format!(
+                "azure devops work-item-type request failed with status {}",
+                work_item_type_response.status
+            )));
+        }
+        let work_item_type: WorkItemTypeResponse =
+            serde_json::from_slice(&work_item_type_response.body).map_err(|err| {
+                IssueTrackerError::RequestFailed(format!(
+                    "failed to parse azure devops work-item-type response: {err}"
+                ))
+            })?;
+
+        let category = work_item_type
+            .states
+            .iter()
+            .find(|state| state.name == work_item.fields.state)
+            .map(|state| state.category.as_str())
+            .ok_or_else(|| {
+                IssueTrackerError::RequestFailed(format!(
+                    "work item state {:?} is not present in work-item-type {:?}'s states list",
+                    work_item.fields.state, work_item.fields.work_item_type
+                ))
+            })?;
+
+        let state = map_state_category(category).ok_or_else(|| {
+            IssueTrackerError::RequestFailed(format!(
+                "unrecognised azure devops work-item-type state category {category:?}"
+            ))
+        })?;
+
+        Ok(WorkItemResolution::Found { state })
     }
 
     fn kind(&self) -> TrackerKind {

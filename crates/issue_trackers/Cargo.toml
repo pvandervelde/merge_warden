@@ -34,6 +34,12 @@ github-bot-sdk = { workspace = true }
 # `reqwest` feature set today either.
 reqwest = { workspace = true }
 serde = { workspace = true }
+# Parses the Azure DevOps work-item/work-item-type JSON response bodies
+# (Task 9.1, `src/azure_devops.rs`) — the first adapter in this crate to
+# deserialize a tracker response body itself (the `github` adapter instead
+# relies on `github-bot-sdk`'s own typed responses). Workspace-pinned,
+# matching every other dependency in this file.
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 # Real (non-dev) dependency as of Task 5.0: `http.rs`'s default DNS resolver
 # (`SystemResolver`, wrapped by `HardenedResolver`) performs OS-level lookups
@@ -59,10 +65,6 @@ tokio = { workspace = true, features = ["net", "time"] }
 # dependency) so this addition does not shift any other crate's resolved
 # version.
 base64 = "=0.22.1"
-# Test-only JSON construction for GitHub REST API response fixtures
-# (`github_tests.rs`) — a normal (non-dev) dependency of the workspace
-# already via `serde_json = "1.0"` at the root.
-serde_json = { workspace = true }
 # `AuthenticationProvider` test double construction needs timestamps for
 # `JsonWebToken`/`InstallationToken` expiry fields (`github_tests.rs`),
 # mirroring `crates/developer_platforms`'s own test double.
@@ -70,7 +72,8 @@ chrono = { workspace = true }
 proptest = "=1.12.0"
 tokio = { workspace = true, features = ["full"] }
 toml = { workspace = true }
-# Declarative mock HTTP server for the `github` adapter's contract tests
-# (`github_tests.rs`) — pinned at the exact version already used by
-# `crates/developer_platforms` (`=0.6.5`) so both crates stay in lockstep.
+# Declarative mock HTTP server for the `github`/`azure_devops` adapters'
+# contract tests (`github_tests.rs`, `azure_devops_tests.rs`) — pinned at the
+# exact version already used by `crates/developer_platforms` (`=0.6.5`) so
+# both crates stay in lockstep.
 wiremock = "=0.6.5"
