@@ -306,6 +306,25 @@ async fn test_resolve_tracker_provider_github_default_dispatches_through_to_the_
 }
 
 #[test]
+fn test_opaque_github_tracker_provider_debug_prints_fixed_placeholder() {
+    let provider: Box<dyn IssueTrackerProvider> =
+        Box::new(CountingProvider::new(TrackerKind::GitHub));
+    let wrapped = OpaqueGitHubTrackerProvider(provider);
+
+    let rendered = format!("{wrapped:?}");
+
+    // The doc comment on `OpaqueGitHubTrackerProvider`'s `Debug` impl
+    // promises a fixed placeholder regardless of the wrapped provider's
+    // actual state -- a mutant that replaces the `fmt` body with a no-op
+    // `Ok(())` (writing nothing to the formatter) would leave `rendered`
+    // empty and fail this assertion.
+    assert!(
+        rendered.contains("OpaqueGitHubTrackerProvider"),
+        "expected the fixed placeholder struct name in the Debug rendering, got {rendered:?}"
+    );
+}
+
+#[test]
 fn test_cap_work_item_references_keeps_all_entries_as_to_resolve_within_the_cap() {
     let input = references(5);
 
