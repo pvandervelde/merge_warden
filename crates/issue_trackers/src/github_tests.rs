@@ -895,6 +895,55 @@ fn test_parse_cross_project_reference_rejects_empty_string() {
     assert_eq!(parse_cross_project_reference(""), None);
 }
 
+/// Kills a surviving mutant in `split_owner_repo` that replaced
+/// `owner.is_empty() || rest.is_empty()` with `&&`: with that mutation, a
+/// leading `/` (empty owner segment, non-empty repo segment) would wrongly
+/// produce `Some(("", "widgets"))` instead of `None`, since the mutated
+/// condition only rejects the pair when *both* segments are empty.
+#[test]
+fn test_parse_cross_project_reference_rejects_empty_owner_segment() {
+    assert_eq!(parse_cross_project_reference("/widgets#42"), None);
+}
+
+/// Mirrors the test above for the other half of the `||`: a trailing `/`
+/// (non-empty owner segment, empty repo segment) must also be rejected —
+/// the mutant described above would wrongly produce `Some(("acme", ""))`
+/// for this input too, since neither segment alone is empty under `&&`.
+#[test]
+fn test_parse_cross_project_reference_rejects_empty_repo_segment() {
+    assert_eq!(parse_cross_project_reference("acme/#42"), None);
+}
+
+/// `split_owner_repo` is also reachable directly from `resolve()`'s
+/// `cross_project` hint path (not only through `parse_cross_project_reference`,
+/// which strips the `#N` suffix before delegating) — exercises the same
+/// empty-owner-segment boundary through that second call site so the
+/// `&&`-mutant described above cannot survive by only breaking the
+/// `parse_cross_project_reference` path while leaving `resolve()`'s direct
+/// use of `split_owner_repo` unexercised at this exact boundary.
+#[tokio::test]
+async fn test_resolve_cross_project_hint_with_empty_owner_segment_returns_not_found_defensively() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(issue_json(1, "open")))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let provider = adapter(&server.uri(), "owner", "repo").await;
+    let malformed = cross_project_reference("1", "/widgets");
+    let result = provider.resolve(&malformed).await;
+
+    match result {
+        Ok(WorkItemResolution::NotFound) => {}
+        other => panic!(
+            "a cross_project hint with an empty owner segment (leading '/') must be handled \
+             defensively as Ok(NotFound), never Err and never a real request; got {other:?}"
+        ),
+    }
+    server.verify().await;
+}
+
 // ---------------------------------------------------------------------------
 // Tier 2: adversarial tests — trait-object / Send+Sync
 // ---------------------------------------------------------------------------
