@@ -32,9 +32,15 @@
 //! same wiring pattern. Task 9.3 adds the `gitlab` adapter — see the
 //! [`gitlab`] module — the one non-GitHub adapter with genuine
 //! cross-project routing logic (not merely a defensive backstop), mirroring
-//! [`github::GitHubAdapter`]'s cross-project-hint-wins precedence rule. As of
-//! this task the `gitlab` module is a RED-phase skeleton (Tester-authored);
-//! it is not yet wired into the Task 8 factory (Task 9.6's responsibility).
+//! [`github::GitHubAdapter`]'s cross-project-hint-wins precedence rule. Task
+//! 9.4 adds the `linear` adapter — see the [`linear`] module — the first (and
+//! only) adapter in this crate that talks GraphQL rather than REST, with a
+//! single fixed cloud endpoint (no operator-supplied `base_url`) and a
+//! genuine design surface around classifying Linear's HTTP-200-even-for-
+//! in-band-errors GraphQL response shape, documented in that module's own
+//! doc comment. As of this task the `linear` module is a RED-phase skeleton
+//! (Tester-authored); it is not yet wired into the Task 8 factory (Task
+//! 9.6's responsibility).
 
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
@@ -49,6 +55,7 @@ pub mod github;
 pub mod gitlab;
 pub mod http;
 pub mod jira;
+pub mod linear;
 
 pub use config::{TrackerConfig, TrackerKind, TrackerProfile};
 
