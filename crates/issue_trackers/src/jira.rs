@@ -9,15 +9,6 @@
 //! [`crate::http::send_and_read_capped`] (issue-tracker.md §6, full checklist,
 //! no exemptions for this adapter).
 //!
-//! # RED-phase skeleton (Task 9.2 Tester)
-//!
-//! This module is written by the Tester as a compilable, intentionally-
-//! unimplemented skeleton: [`JiraAdapter::new`], [`JiraAdapter::resolve`],
-//! [`map_status_category`], and [`IssueTrackerProvider::kind`] for this
-//! adapter all currently `todo!()`. The struct shape and function signatures
-//! below are the actual design the Coder (Task 9.2 GREEN phase) must
-//! implement against — `jira_tests.rs` exercises only this public surface.
-//!
 //! # Single HTTP call per `resolve` (simpler than `azure_devops`)
 //!
 //! Unlike Azure DevOps (two sequential calls — the raw state name and a
@@ -162,12 +153,7 @@ impl JiraAdapter {
     /// path that ever builds this adapter's client, which is how
     /// issue-tracker.md §6's full checklist (HTTPS-only, no redirects,
     /// post-DNS-resolution IP blocking, timeout, response-size cap) ends up
-    /// applied to every request this adapter issues.
-    ///
-    /// # RED-phase skeleton
-    ///
-    /// Intentionally `todo!()` — the Coder (Task 9.2 GREEN phase) implements
-    /// the profile-variant match and `build_hardened_client` call, mirroring
+    /// applied to every request this adapter issues. Mirrors
     /// [`crate::azure_devops::AzureDevOpsAdapter::new`]'s shape exactly.
     pub fn new(
         profile: &TrackerProfile,
@@ -235,11 +221,6 @@ impl JiraAdapter {
 /// Pure and synchronous specifically so it can be exhaustively unit- and
 /// property-tested without any HTTP mocking (`jira_tests.rs`), mirroring
 /// [`crate::azure_devops::map_state_category`]'s contract shape exactly.
-///
-/// # RED-phase skeleton
-///
-/// Intentionally `todo!()` — the Coder (Task 9.2 GREEN phase) implements the
-/// three-entry match above.
 pub fn map_status_category(category_key: &str) -> Option<WorkItemState> {
     match category_key {
         "new" | "indeterminate" => Some(WorkItemState::Open),
@@ -283,11 +264,8 @@ struct StatusCategory {
 
 #[async_trait]
 impl IssueTrackerProvider for JiraAdapter {
-    /// # RED-phase skeleton
-    ///
-    /// Intentionally `todo!()` — the Coder (Task 9.2 GREEN phase) implements
-    /// the full flow documented at the top of this module: defensive
-    /// cross-project backstop, fresh `std::env::var` read of
+    /// Implements the full flow documented at the top of this module:
+    /// defensive cross-project backstop, fresh `std::env::var` read of
     /// `self.auth_token_env`, the single GET request (bearer-authenticated,
     /// via [`crate::http::build_url_with_path_segments`] +
     /// [`crate::http::send_and_read_capped`]), 404/401/403/other-non-2xx
@@ -333,13 +311,6 @@ impl IssueTrackerProvider for JiraAdapter {
         Ok(WorkItemResolution::Found { state })
     }
 
-    /// # RED-phase skeleton
-    ///
-    /// Intentionally `todo!()` even though the real implementation is a
-    /// single-line `TrackerKind::Jira` literal — kept unimplemented here so
-    /// `test_kind_returns_jira_tracker_kind` genuinely fails against this
-    /// skeleton rather than coincidentally passing before any other part of
-    /// this adapter exists.
     fn kind(&self) -> TrackerKind {
         TrackerKind::Jira
     }

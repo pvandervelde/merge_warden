@@ -44,6 +44,24 @@
 //! `reqwest::RequestBuilder::basic_auth`, which performs the
 //! `base64(":" + pat)` encoding internally — this module never constructs
 //! that header value by hand.
+//!
+//! # Error mapping
+//!
+//! - `reference.cross_project.is_some()` → `Ok(NotFound)`, no network call.
+//! - Call 1 (work item) HTTP 404 → `Ok(NotFound)`.
+//! - Call 1 or call 2 HTTP 401/403 → `Err(AuthenticationFailed)`.
+//! - Call 2 (work item type) HTTP 404 → `Err(RequestFailed)`, deliberately
+//!   **not** `NotFound` — the work item itself was already found by call 1,
+//!   so a missing work-item-type is an infrastructure anomaly, not "work item
+//!   not found."
+//! - Either call's `fields."System.State"` value absent from call 2's
+//!   `states[]` array, or an unrecognised `states[].category` (i.e.
+//!   [`map_state_category`] returns `None`) → `Err(RequestFailed)`, never a
+//!   silent default.
+//! - Any other non-2xx from either call, network error, timeout, oversized
+//!   response, or JSON-parse failure → `Err(RequestFailed)`.
+//! - A missing `auth_token_env` environment variable at call time →
+//!   `Err(InvalidConfiguration)`, with no network call at all.
 
 use async_trait::async_trait;
 use serde::Deserialize;

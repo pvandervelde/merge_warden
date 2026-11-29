@@ -38,9 +38,9 @@
 //! single fixed cloud endpoint (no operator-supplied `base_url`) and a
 //! genuine design surface around classifying Linear's HTTP-200-even-for-
 //! in-band-errors GraphQL response shape, documented in that module's own
-//! doc comment. As of this task the `linear` module is a RED-phase skeleton
-//! (Tester-authored); it is not yet wired into the Task 8 factory (Task
-//! 9.6's responsibility).
+//! doc comment. As of this task all four non-GitHub adapters
+//! (`azure_devops`, `jira`, `gitlab`, `linear`) are fully implemented; none
+//! is yet wired into the Task 8 factory (Task 9.6's responsibility).
 
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]

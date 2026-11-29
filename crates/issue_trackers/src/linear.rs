@@ -262,15 +262,7 @@ impl LinearAdapter {
         profile: &TrackerProfile,
         team_key: impl Into<String>,
     ) -> Result<Self, IssueTrackerError> {
-        let auth_token_env = match profile {
-            TrackerProfile::Linear { auth_token_env } => auth_token_env.clone(),
-            other => {
-                return Err(IssueTrackerError::InvalidConfiguration(format!(
-                    "LinearAdapter requires a TrackerProfile::Linear profile, got {:?}",
-                    other.kind()
-                )))
-            }
-        };
+        let auth_token_env = linear_auth_token_env(profile)?;
         // build_hardened_client re-validates the profile (trivially Ok(()) for
         // TrackerProfile::Linear, which has no base_url to check) and installs
         // the DNS-rebinding-safe resolver (§6, full checklist) — the only
@@ -333,15 +325,7 @@ impl LinearAdapter {
         endpoint: impl Into<String>,
         team_key: impl Into<String>,
     ) -> Result<Self, IssueTrackerError> {
-        let auth_token_env = match profile {
-            TrackerProfile::Linear { auth_token_env } => auth_token_env.clone(),
-            other => {
-                return Err(IssueTrackerError::InvalidConfiguration(format!(
-                    "LinearAdapter requires a TrackerProfile::Linear profile, got {:?}",
-                    other.kind()
-                )))
-            }
-        };
+        let auth_token_env = linear_auth_token_env(profile)?;
         let client = build_hardened_client(profile)?;
         Ok(Self {
             client,
@@ -349,6 +333,27 @@ impl LinearAdapter {
             team_key: team_key.into(),
             auth_token_env,
         })
+    }
+}
+
+/// Extracts [`TrackerProfile::Linear::auth_token_env`] from `profile`, or
+/// [`IssueTrackerError::InvalidConfiguration`] naming the profile's actual
+/// [`TrackerKind`] for any other variant.
+///
+/// Shared between [`LinearAdapter::new`] and the test-only
+/// [`LinearAdapter::with_hardened_client_and_endpoint`] — both genuinely
+/// construct this adapter through the real [`build_hardened_client`] path
+/// and so both genuinely need this same profile-variant check, unlike every
+/// other adapter in this crate, whose test-only constructor
+/// (`with_client`) bypasses the profile match entirely by taking its fields
+/// directly.
+fn linear_auth_token_env(profile: &TrackerProfile) -> Result<String, IssueTrackerError> {
+    match profile {
+        TrackerProfile::Linear { auth_token_env } => Ok(auth_token_env.clone()),
+        other => Err(IssueTrackerError::InvalidConfiguration(format!(
+            "LinearAdapter requires a TrackerProfile::Linear profile, got {:?}",
+            other.kind()
+        ))),
     }
 }
 

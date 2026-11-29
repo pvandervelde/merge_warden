@@ -10,16 +10,8 @@
 //! [`crate::http::send_and_read_capped`] (issue-tracker.md §6, full
 //! checklist, no exemptions for this adapter).
 //!
-//! # RED-phase skeleton (Task 9.3 Tester)
-//!
-//! This module is written by the Tester as a compilable, intentionally-
-//! unimplemented skeleton: [`GitLabAdapter::new`], [`GitLabAdapter::resolve`],
-//! and [`IssueTrackerProvider::kind`] for this adapter all currently
-//! `todo!()`. [`map_issue_state`] is likewise `todo!()`. The struct shape and
-//! function signatures below are the actual design the Coder (Task 9.3 GREEN
-//! phase) must implement against — `gitlab_tests.rs` exercises only this
-//! public surface. This adapter is **not** wired into the Task 8 factory by
-//! this task (that is Task 9.6's responsibility).
+//! This adapter is **not** wired into the Task 8 factory by this task (that
+//! is Task 9.6's responsibility).
 //!
 //! # Single HTTP call per `resolve`
 //!
@@ -164,15 +156,6 @@ use crate::{
 /// environment-variable *name*, never the token value it points at) or
 /// `reqwest::Client` (which has its own, already-redaction-safe `Debug`
 /// impl).
-///
-/// RED-phase skeleton note: every field below is currently unread outside
-/// `#[cfg(test)]` (`resolve`/`new` are `todo!()`), so rustc's `dead_code`
-/// lint flags all four as "never read" despite the derived `Debug` impl
-/// (which the lint intentionally ignores — see the module-level build
-/// output this Tester observed). `#[allow(dead_code)]` here records that
-/// this is expected and temporary: the Coder's GREEN-phase implementation
-/// of `resolve` reads every one of these fields, resolving the warning
-/// without needing this attribute at all at that point.
 #[derive(Debug)]
 pub struct GitLabAdapter {
     /// The hardened outbound HTTP client, built once (at
@@ -211,12 +194,7 @@ impl GitLabAdapter {
     /// path that ever builds this adapter's client, which is how
     /// issue-tracker.md §6's full checklist (HTTPS-only, no redirects,
     /// post-DNS-resolution IP blocking, timeout, response-size cap) ends up
-    /// applied to every request this adapter issues.
-    ///
-    /// # RED-phase skeleton
-    ///
-    /// Intentionally `todo!()` — the Coder (Task 9.3 GREEN phase) implements
-    /// the profile-variant match and `build_hardened_client` call, mirroring
+    /// applied to every request this adapter issues. Mirrors
     /// [`crate::jira::JiraAdapter::new`]'s shape exactly.
     pub fn new(
         profile: &TrackerProfile,
@@ -285,11 +263,6 @@ impl GitLabAdapter {
 /// property-tested without any HTTP mocking (`gitlab_tests.rs`), mirroring
 /// [`crate::jira::map_status_category`]'s/[`crate::azure_devops::map_state_category`]'s
 /// contract shape exactly.
-///
-/// # RED-phase skeleton
-///
-/// Intentionally `todo!()` — the Coder (Task 9.3 GREEN phase) implements the
-/// two-entry match above.
 pub fn map_issue_state(state: &str) -> Option<WorkItemState> {
     match state {
         "opened" => Some(WorkItemState::Open),
@@ -301,12 +274,6 @@ pub fn map_issue_state(state: &str) -> Option<WorkItemState> {
 /// GitLab issue response shape
 /// (`GET {base_url}/api/v4/projects/{id}/issues/{issue_iid}`) — only the
 /// field this adapter actually consumes.
-///
-/// RED-phase skeleton note: never constructed yet (`resolve` is `todo!()`),
-/// hence `#[allow(dead_code)]` — the Coder's GREEN-phase implementation of
-/// `resolve` deserializes a response into this type via
-/// [`crate::http::parse_tracker_response`], resolving the warning without
-/// needing this attribute at all at that point.
 #[derive(Debug, Deserialize)]
 struct IssueResponse {
     /// `state` — `"opened"` or `"closed"`; see [`map_issue_state`].
@@ -315,13 +282,10 @@ struct IssueResponse {
 
 #[async_trait]
 impl IssueTrackerProvider for GitLabAdapter {
-    /// # RED-phase skeleton
-    ///
-    /// Intentionally `todo!()` — the Coder (Task 9.3 GREEN phase) implements
-    /// the full flow documented at the top of this module: cross-project
-    /// routing (NOT defensive-only — see the module doc comment), fresh
-    /// `std::env::var` read of `self.auth_token_env`, the single GET request
-    /// (`PRIVATE-TOKEN`-authenticated, via
+    /// Implements the full flow documented at the top of this module:
+    /// cross-project routing (NOT defensive-only — see the module doc
+    /// comment), fresh `std::env::var` read of `self.auth_token_env`, the
+    /// single GET request (`PRIVATE-TOKEN`-authenticated, via
     /// [`crate::http::build_url_with_path_segments`] with the target project
     /// path as a single, `%2F`-encoded segment +
     /// [`crate::http::send_and_read_capped`]), 404/401/403/other-non-2xx
@@ -380,13 +344,6 @@ impl IssueTrackerProvider for GitLabAdapter {
         Ok(WorkItemResolution::Found { state })
     }
 
-    /// # RED-phase skeleton
-    ///
-    /// Intentionally `todo!()` even though the real implementation is a
-    /// single-line `TrackerKind::GitLab` literal — kept unimplemented here so
-    /// a `test_kind_returns_gitlab_tracker_kind` test genuinely fails against
-    /// this skeleton rather than coincidentally passing before any other part
-    /// of this adapter exists.
     fn kind(&self) -> TrackerKind {
         TrackerKind::GitLab
     }
