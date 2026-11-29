@@ -174,19 +174,13 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::config::{TrackerKind, TrackerProfile};
-// RED-phase skeleton note: every name imported below is required by the
-// documented design (see this module's doc comment) but is not yet
-// referenced anywhere, since `new`/`resolve` are `todo!()` placeholders —
-// the Coder (Task 9.4 GREEN phase) is expected to consume every one of
-// these, mirroring `crate::jira`'s/`crate::gitlab`'s wiring, minus
+// `is_authentication_failure` is not referenced directly in this module —
+// `parse_tracker_response` applies it internally (see http.rs) — mirroring
+// `crate::jira`'s/`crate::gitlab`'s identical wiring, minus
 // `build_url_with_path_segments` (no purpose for a single fixed GraphQL
-// endpoint — see the module doc comment). `#[allow(unused_imports)]` here
-// (rather than deleting the imports) keeps this file's `use` block identical
-// in shape to what the GREEN-phase implementation actually needs.
-#[allow(unused_imports)]
+// endpoint — see the module doc comment).
 use crate::http::{
-    build_hardened_client, is_authentication_failure, parse_tracker_response, read_auth_token,
-    send_and_read_capped,
+    build_hardened_client, parse_tracker_response, read_auth_token, send_and_read_capped,
 };
 use crate::{
     IssueTrackerError, IssueTrackerProvider, WorkItemReference, WorkItemResolution, WorkItemState,
@@ -203,12 +197,6 @@ pub const LINEAR_GRAPHQL_ENDPOINT: &str = "https://api.linear.app/graphql";
 /// `$id` is bound to [`crate::WorkItemReference::key`] verbatim via the
 /// request body's `variables` object — see the module doc comment's "Single
 /// GraphQL call per `resolve`" section.
-///
-/// RED-phase skeleton note: never referenced yet (`resolve` is `todo!()`),
-/// hence `#[allow(dead_code)]` — the Coder's GREEN-phase implementation of
-/// `resolve` builds its request body from this constant, resolving the
-/// warning without needing this attribute at all at that point.
-#[allow(dead_code)]
 const LINEAR_ISSUE_QUERY: &str =
     "query($id: String!) { issue(id: $id) { identifier state { type } } }";
 
@@ -225,15 +213,7 @@ const LINEAR_ISSUE_QUERY: &str =
 /// environment-variable *name*, never the token value it points at) or
 /// `reqwest::Client` (which has its own, already-redaction-safe `Debug`
 /// impl).
-///
-/// RED-phase skeleton note: every field below is currently unread outside
-/// `#[cfg(test)]` (`resolve`/`new` are `todo!()`), so rustc's `dead_code`
-/// lint flags some as "never read" despite the derived `Debug` impl (which
-/// the lint intentionally ignores). `#[allow(dead_code)]` here records that
-/// this is expected and temporary: the Coder's GREEN-phase implementation of
-/// `resolve` reads every one of these fields.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub struct LinearAdapter {
     /// The hardened outbound HTTP client, built once (at
     /// [`LinearAdapter::new`] time) via [`crate::http::build_hardened_client`].
@@ -255,6 +235,7 @@ pub struct LinearAdapter {
     /// only for signature symmetry with every other adapter's constructor —
     /// see the module doc comment's "Single GraphQL call per `resolve`"
     /// section for why `resolve` never reads it when building a request.
+    #[allow(dead_code)]
     team_key: String,
     /// Name of the environment variable holding the Linear API key. Never
     /// the secret value itself.
@@ -277,18 +258,30 @@ impl LinearAdapter {
     /// operator-supplied `base_url` for this particular tracker kind. The
     /// endpoint itself is always hardcoded to [`LINEAR_GRAPHQL_ENDPOINT`] —
     /// never read from `profile`.
-    ///
-    /// # RED-phase skeleton
-    ///
-    /// Intentionally `todo!()` — the Coder (Task 9.4 GREEN phase) implements
-    /// the profile-variant match and `build_hardened_client` call, mirroring
-    /// [`crate::jira::JiraAdapter::new`]'s shape, minus a `base_url` field.
     pub fn new(
         profile: &TrackerProfile,
         team_key: impl Into<String>,
     ) -> Result<Self, IssueTrackerError> {
-        let _ = (profile, team_key.into());
-        todo!("Task 9.4 GREEN phase: match TrackerProfile::Linear, call build_hardened_client")
+        let auth_token_env = match profile {
+            TrackerProfile::Linear { auth_token_env } => auth_token_env.clone(),
+            other => {
+                return Err(IssueTrackerError::InvalidConfiguration(format!(
+                    "LinearAdapter requires a TrackerProfile::Linear profile, got {:?}",
+                    other.kind()
+                )))
+            }
+        };
+        // build_hardened_client re-validates the profile (trivially Ok(()) for
+        // TrackerProfile::Linear, which has no base_url to check) and installs
+        // the DNS-rebinding-safe resolver (§6, full checklist) — the only
+        // production path that ever builds this adapter's client.
+        let client = build_hardened_client(profile)?;
+        Ok(Self {
+            client,
+            endpoint: LINEAR_GRAPHQL_ENDPOINT.to_string(),
+            team_key: team_key.into(),
+            auth_token_env,
+        })
     }
 
     /// Test-only constructor that injects an already-built `client` and
@@ -375,14 +368,12 @@ impl LinearAdapter {
 /// property-tested without any HTTP mocking (`linear_tests.rs`), mirroring
 /// [`crate::jira::map_status_category`]'s/[`crate::gitlab::map_issue_state`]'s
 /// contract shape exactly.
-///
-/// # RED-phase skeleton
-///
-/// Intentionally `todo!()` — the Coder (Task 9.4 GREEN phase) implements the
-/// six-entry match above.
 pub fn map_state_type(state_type: &str) -> Option<WorkItemState> {
-    let _ = state_type;
-    todo!("Task 9.4 GREEN phase: six-entry match per issue-tracker.md section 4's Linear row")
+    match state_type {
+        "triage" | "backlog" | "unstarted" | "started" => Some(WorkItemState::Open),
+        "completed" | "cancelled" => Some(WorkItemState::Closed),
+        _ => None,
+    }
 }
 
 /// Returns `true` iff `error` looks authentication-shaped, per the module doc
@@ -397,18 +388,18 @@ pub fn map_state_type(state_type: &str) -> Option<WorkItemState> {
 /// signals one this way at all (see the module doc comment). This function
 /// exists so [`classify_graphql_errors`] has a single, documented place this
 /// heuristic lives, rather than being inlined and un-named inside `resolve`.
-///
-/// # RED-phase skeleton
-///
-/// Intentionally `todo!()` — the Coder (Task 9.4 GREEN phase) implements the
-/// message/extensions-code check described above. `#[allow(dead_code)]`:
-/// never called yet (`resolve`/[`classify_graphql_errors`] are themselves
-/// `todo!()`), resolved without needing this attribute once the Coder wires
-/// it into [`classify_graphql_errors`].
-#[allow(dead_code)]
 fn is_authentication_shaped_graphql_error(error: &GraphQlErrorEntry) -> bool {
-    let _ = error;
-    todo!("Task 9.4 GREEN phase: message/extensions.code authentication-shaped heuristic")
+    let message = error.message.to_lowercase();
+    if message.contains("authentication") || message.contains("unauthorized") {
+        return true;
+    }
+    match error.extensions.as_ref().and_then(|ext| ext.code.as_ref()) {
+        Some(code) => {
+            let code = code.to_lowercase();
+            code == "authentication_error" || code == "unauthenticated"
+        }
+        None => false,
+    }
 }
 
 /// Classifies a non-empty top-level GraphQL `"errors"` array (HTTP status was
@@ -420,18 +411,18 @@ fn is_authentication_shaped_graphql_error(error: &GraphQlErrorEntry) -> bool {
 /// error). Never returns `Ok` — callers only reach this function once
 /// `errors` is known to be non-empty (see the module doc comment's "GENUINE
 /// DESIGN SURFACE" section, point 2).
-///
-/// # RED-phase skeleton
-///
-/// Intentionally `todo!()` — the Coder (Task 9.4 GREEN phase) implements the
-/// `.any(is_authentication_shaped_graphql_error)` dispatch described above.
-/// `#[allow(dead_code)]`: never called yet (`resolve` is itself `todo!()`),
-/// resolved without needing this attribute once the Coder wires it into
-/// `resolve`.
-#[allow(dead_code)]
 fn classify_graphql_errors(errors: &[GraphQlErrorEntry]) -> IssueTrackerError {
-    let _ = errors;
-    todo!("Task 9.4 GREEN phase: any-authentication-shaped-entry dispatch")
+    if errors.iter().any(is_authentication_shaped_graphql_error) {
+        IssueTrackerError::AuthenticationFailed(
+            "linear rejected the credential for the issue request (in-band GraphQL error)"
+                .to_string(),
+        )
+    } else {
+        IssueTrackerError::RequestFailed(format!(
+            "linear issue request returned {} in-band GraphQL error(s)",
+            errors.len()
+        ))
+    }
 }
 
 /// Top-level Linear GraphQL response envelope
@@ -441,7 +432,6 @@ fn classify_graphql_errors(errors: &[GraphQlErrorEntry]) -> IssueTrackerError {
 /// `errors` only, or (per Linear's own documented partial-success behaviour)
 /// both at once.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct GraphQlResponse {
     /// `data` — present (though its `issue` field may itself be `null`) on a
     /// successful or partially-successful response; absent on some
@@ -457,7 +447,6 @@ struct GraphQlResponse {
 
 /// `data` — only the `issue` field this adapter's query requests.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct GraphQlData {
     /// `data.issue` — `null`/absent when no issue matches the queried `id`
     /// (issue-tracker.md §4/§9.1's expected "not found" shape for this
@@ -469,7 +458,6 @@ struct GraphQlData {
 
 /// `data.issue` — only the `state` sub-object this adapter's query requests.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct IssueNode {
     /// `data.issue.state`.
     state: IssueState,
@@ -478,7 +466,6 @@ struct IssueNode {
 /// `data.issue.state` — only the `type` field this adapter actually
 /// consumes (the value [`map_state_type`] interprets).
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct IssueState {
     /// `data.issue.state.type` — e.g. `"triage"`, `"started"`,
     /// `"completed"`; see [`map_state_type`]. `#[serde(rename = "type")]`
@@ -490,7 +477,6 @@ struct IssueState {
 /// A single entry of the top-level `errors` array — only the fields
 /// [`is_authentication_shaped_graphql_error`] actually inspects.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct GraphQlErrorEntry {
     /// `errors[].message` — human-readable error text. Defaults to an empty
     /// string if absent (a GraphQL error entry's `message` field is
@@ -506,7 +492,6 @@ struct GraphQlErrorEntry {
 
 /// `errors[].extensions` — only the `code` field this adapter inspects.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct GraphQlErrorExtensions {
     /// `errors[].extensions.code` — e.g. a hypothetical
     /// `"AUTHENTICATION_ERROR"`/`"UNAUTHENTICATED"` value; see
@@ -517,11 +502,8 @@ struct GraphQlErrorExtensions {
 
 #[async_trait]
 impl IssueTrackerProvider for LinearAdapter {
-    /// # RED-phase skeleton
-    ///
-    /// Intentionally `todo!()` — the Coder (Task 9.4 GREEN phase) implements
-    /// the full flow documented at the top of this module: defensive
-    /// cross-project backstop, fresh `std::env::var` read of
+    /// Implements the full flow documented at the top of this module:
+    /// defensive cross-project backstop, fresh `std::env::var` read of
     /// `self.auth_token_env`, the single POST request
     /// (`Authorization: {token}`-authenticated, no `"Bearer "` prefix, body
     /// `{"query": LINEAR_ISSUE_QUERY, "variables": {"id": reference.key}}`),
@@ -532,23 +514,56 @@ impl IssueTrackerProvider for LinearAdapter {
         &self,
         reference: &WorkItemReference,
     ) -> Result<WorkItemResolution, IssueTrackerError> {
-        let _ = reference;
-        todo!(
-            "Task 9.4 GREEN phase: defensive cross-project backstop, Authorization header (no \
-             Bearer prefix), POST {{endpoint}} with the LINEAR_ISSUE_QUERY/id-variable body, \
-             status-check-then-in-band-errors-then-null-data classification, map_state_type"
+        // Defensive cross-project backstop (issue-tracker.md §5 point 4):
+        // Linear has no cross-project reference concept, so a
+        // `cross_project: Some(_)` reference must never reach the network —
+        // never a panic, never a silent query against the identifier alone.
+        if reference.cross_project.is_some() {
+            return Ok(WorkItemResolution::NotFound);
+        }
+
+        // The token is read fresh on every call — never cached on `self`,
+        // never logged, never embedded in any error message.
+        let token = read_auth_token(&self.auth_token_env, "linear")?;
+
+        let body = serde_json::json!({
+            "query": LINEAR_ISSUE_QUERY,
+            "variables": { "id": reference.key },
+        });
+
+        let response = send_and_read_capped(
+            self.client
+                .post(self.endpoint.as_str())
+                .header("Authorization", &token)
+                .json(&body),
         )
+        .await?;
+
+        let parsed: GraphQlResponse = parse_tracker_response(response, "linear", "issue")?;
+
+        if let Some(errors) = parsed.errors {
+            if !errors.is_empty() {
+                return Err(classify_graphql_errors(&errors));
+            }
+        }
+
+        let issue = match parsed.data.and_then(|data| data.issue) {
+            Some(issue) => issue,
+            None => return Ok(WorkItemResolution::NotFound),
+        };
+
+        let state = map_state_type(&issue.state.state_type).ok_or_else(|| {
+            IssueTrackerError::RequestFailed(format!(
+                "unrecognised linear state.type {:?}",
+                issue.state.state_type
+            ))
+        })?;
+
+        Ok(WorkItemResolution::Found { state })
     }
 
-    /// # RED-phase skeleton
-    ///
-    /// Intentionally `todo!()` even though the real implementation is a
-    /// single-line `TrackerKind::Linear` literal — kept unimplemented here so
-    /// `test_kind_returns_linear_tracker_kind` genuinely fails against this
-    /// skeleton rather than coincidentally passing before any other part of
-    /// this adapter exists.
     fn kind(&self) -> TrackerKind {
-        todo!("Task 9.4 GREEN phase: TrackerKind::Linear")
+        TrackerKind::Linear
     }
 }
 
