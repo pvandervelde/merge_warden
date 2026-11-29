@@ -29,7 +29,12 @@
 //! pattern the remaining per-tracker adapters (`jira`, `gitlab`, `linear`)
 //! are expected to follow in Tasks 9.2-9.4. Task 9.2 adds the `jira` adapter
 //! — see the [`jira`] module — a simpler, single-HTTP-call consumer of the
-//! same wiring pattern.
+//! same wiring pattern. Task 9.3 adds the `gitlab` adapter — see the
+//! [`gitlab`] module — the one non-GitHub adapter with genuine
+//! cross-project routing logic (not merely a defensive backstop), mirroring
+//! [`github::GitHubAdapter`]'s cross-project-hint-wins precedence rule. As of
+//! this task the `gitlab` module is a RED-phase skeleton (Tester-authored);
+//! it is not yet wired into the Task 8 factory (Task 9.6's responsibility).
 
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
@@ -41,6 +46,7 @@ pub mod cache;
 pub mod config;
 pub mod factory;
 pub mod github;
+pub mod gitlab;
 pub mod http;
 pub mod jira;
 
