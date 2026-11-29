@@ -143,16 +143,6 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::config::{TrackerKind, TrackerProfile};
-// RED-phase skeleton note: every name imported below is required by the
-// documented design (see this module's doc comment) but is not yet
-// referenced anywhere, since `new`/`resolve` are `todo!()` placeholders —
-// the Coder (Task 9.3 GREEN phase) is expected to consume every one of
-// these, mirroring `crate::jira`'s/`crate::azure_devops`'s wiring exactly.
-// `#[allow(unused_imports)]` here (rather than deleting the imports) keeps
-// this file's `use` block identical in shape to what the GREEN-phase
-// implementation actually needs, so the Coder is not left to rediscover
-// which shared `http` primitives this adapter must call.
-#[allow(unused_imports)]
 use crate::http::{
     build_hardened_client, build_url_with_path_segments, parse_tracker_response, read_auth_token,
     send_and_read_capped,
@@ -184,7 +174,6 @@ use crate::{
 /// of `resolve` reads every one of these fields, resolving the warning
 /// without needing this attribute at all at that point.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub struct GitLabAdapter {
     /// The hardened outbound HTTP client, built once (at
     /// [`GitLabAdapter::new`] time) via [`crate::http::build_hardened_client`].
@@ -233,8 +222,28 @@ impl GitLabAdapter {
         profile: &TrackerProfile,
         project_path: impl Into<String>,
     ) -> Result<Self, IssueTrackerError> {
-        let _ = (profile, project_path.into());
-        todo!("Task 9.3 GREEN phase: mirror JiraAdapter::new's profile match + build_hardened_client call")
+        let (base_url, auth_token_env) = match profile {
+            TrackerProfile::GitLab {
+                base_url,
+                auth_token_env,
+            } => (base_url.clone(), auth_token_env.clone()),
+            other => {
+                return Err(IssueTrackerError::InvalidConfiguration(format!(
+                    "GitLabAdapter requires a TrackerProfile::GitLab profile, got {:?}",
+                    other.kind()
+                )))
+            }
+        };
+        // build_hardened_client re-validates the https-only requirement and
+        // installs the DNS-rebinding-safe resolver (§6, full checklist) — the
+        // only production path that ever builds this adapter's client.
+        let client = build_hardened_client(profile)?;
+        Ok(Self {
+            client,
+            base_url,
+            project_path: project_path.into(),
+            auth_token_env,
+        })
     }
 
     /// Test-only constructor that injects an already-built `client` and
@@ -282,8 +291,11 @@ impl GitLabAdapter {
 /// Intentionally `todo!()` — the Coder (Task 9.3 GREEN phase) implements the
 /// two-entry match above.
 pub fn map_issue_state(state: &str) -> Option<WorkItemState> {
-    let _ = state;
-    todo!("Task 9.3 GREEN phase: \"opened\" -> Open, \"closed\" -> Closed, else None")
+    match state {
+        "opened" => Some(WorkItemState::Open),
+        "closed" => Some(WorkItemState::Closed),
+        _ => None,
+    }
 }
 
 /// GitLab issue response shape
@@ -296,7 +308,6 @@ pub fn map_issue_state(state: &str) -> Option<WorkItemState> {
 /// [`crate::http::parse_tracker_response`], resolving the warning without
 /// needing this attribute at all at that point.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct IssueResponse {
     /// `state` — `"opened"` or `"closed"`; see [`map_issue_state`].
     state: String,
@@ -319,12 +330,54 @@ impl IssueTrackerProvider for GitLabAdapter {
         &self,
         reference: &WorkItemReference,
     ) -> Result<WorkItemResolution, IssueTrackerError> {
-        let _ = reference;
-        todo!(
-            "Task 9.3 GREEN phase: cross-project routing (hint wins over self.project_path), \
-             PRIVATE-TOKEN auth, GET {{base_url}}/api/v4/projects/{{id}}/issues/{{issue_iid}}, \
-             404/401/403/other-non-2xx mapping, map_issue_state"
-        )
+        // Cross-project routing (issue-tracker.md §5 point 1): GitLab is NOT
+        // defensive-only here — an explicit `cross_project` hint always wins
+        // over the adapter's own configured `project_path`, and the lookup
+        // genuinely targets that hint's project over the network (never a
+        // `NotFound` short-circuit), mirroring
+        // `crate::github::GitHubAdapter::resolve`'s precedence rule exactly.
+        let target_project: &str = match &reference.cross_project {
+            Some(hint) => hint.project.as_str(),
+            None => self.project_path.as_str(),
+        };
+
+        // The token is read fresh on every call — never cached on `self`,
+        // never logged, never embedded in any error message.
+        let token = read_auth_token(&self.auth_token_env, "gitlab")?;
+
+        // `target_project` is passed as a single `&str` element of the
+        // `segments` slice (never pre-split on `/`), so
+        // `build_url_with_path_segments` percent-encodes its internal `/`
+        // characters as `%2F` — GitLab's `:id` path parameter requires
+        // exactly this encoding (see this module's doc comment).
+        let url = build_url_with_path_segments(
+            &self.base_url,
+            &[
+                "api",
+                "v4",
+                "projects",
+                target_project,
+                "issues",
+                &reference.key,
+            ],
+        )?;
+
+        let response =
+            send_and_read_capped(self.client.get(url).header("PRIVATE-TOKEN", &token)).await?;
+
+        if response.status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(WorkItemResolution::NotFound);
+        }
+        let issue: IssueResponse = parse_tracker_response(response, "gitlab", "issue")?;
+
+        let state = map_issue_state(&issue.state).ok_or_else(|| {
+            IssueTrackerError::RequestFailed(format!(
+                "unrecognised gitlab issue state {:?}",
+                issue.state
+            ))
+        })?;
+
+        Ok(WorkItemResolution::Found { state })
     }
 
     /// # RED-phase skeleton
@@ -335,7 +388,7 @@ impl IssueTrackerProvider for GitLabAdapter {
     /// this skeleton rather than coincidentally passing before any other part
     /// of this adapter exists.
     fn kind(&self) -> TrackerKind {
-        todo!("Task 9.3 GREEN phase: TrackerKind::GitLab")
+        TrackerKind::GitLab
     }
 }
 
