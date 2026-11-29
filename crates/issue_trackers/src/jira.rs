@@ -100,8 +100,10 @@
 //!   all (checked before any request is issued).
 
 use async_trait::async_trait;
+use serde::Deserialize;
 
 use crate::config::{TrackerKind, TrackerProfile};
+use crate::http::{build_hardened_client, build_url_with_path_segments, send_and_read_capped};
 use crate::{
     IssueTrackerError, IssueTrackerProvider, WorkItemReference, WorkItemResolution, WorkItemState,
 };
@@ -135,7 +137,10 @@ pub struct JiraAdapter {
     /// time, before this adapter is ever constructed. See the module doc
     /// comment's "`project_key` is accepted but never consulted by `resolve`"
     /// section for why this field is stored but not read when building a
-    /// request.
+    /// request. `#[allow(dead_code)]` because that non-use is intentional
+    /// (documented, not an oversight) and the derived `Debug` impl's own
+    /// read of this field does not satisfy clippy's dead-code analysis.
+    #[allow(dead_code)]
     project_key: String,
     /// Name of the environment variable holding the Jira API
     /// token/Personal Access Token. Never the secret value itself.
@@ -165,12 +170,28 @@ impl JiraAdapter {
         profile: &TrackerProfile,
         project_key: impl Into<String>,
     ) -> Result<Self, IssueTrackerError> {
-        let _ = project_key;
-        todo!(
-            "Task 9.2 Coder: match profile against TrackerProfile::Jira (else \
-             InvalidConfiguration naming profile.kind()), then build_hardened_client(profile)?, \
-             mirroring AzureDevOpsAdapter::new; profile={profile:?}"
-        )
+        let (base_url, auth_token_env) = match profile {
+            TrackerProfile::Jira {
+                base_url,
+                auth_token_env,
+            } => (base_url.clone(), auth_token_env.clone()),
+            other => {
+                return Err(IssueTrackerError::InvalidConfiguration(format!(
+                    "JiraAdapter requires a TrackerProfile::Jira profile, got {:?}",
+                    other.kind()
+                )))
+            }
+        };
+        // build_hardened_client re-validates the https-only requirement and
+        // installs the DNS-rebinding-safe resolver (§6, full checklist) — the
+        // only production path that ever builds this adapter's client.
+        let client = build_hardened_client(profile)?;
+        Ok(Self {
+            client,
+            base_url,
+            project_key: project_key.into(),
+            auth_token_env,
+        })
     }
 
     /// Test-only constructor that injects an already-built `client` and
@@ -217,11 +238,50 @@ impl JiraAdapter {
 /// Intentionally `todo!()` — the Coder (Task 9.2 GREEN phase) implements the
 /// three-entry match above.
 pub fn map_status_category(category_key: &str) -> Option<WorkItemState> {
-    todo!(
-        "Task 9.2 Coder: \"new\"/\"indeterminate\" -> Some(WorkItemState::Open); \"done\" -> \
-         Some(WorkItemState::Closed); else None (issue-tracker.md §4's Jira row); \
-         category_key={category_key:?}"
-    )
+    match category_key {
+        "new" | "indeterminate" => Some(WorkItemState::Open),
+        "done" => Some(WorkItemState::Closed),
+        _ => None,
+    }
+}
+
+/// Jira issue response shape (`GET {base_url}/rest/api/3/issue/{key}?fields=status`)
+/// — only the fields this adapter actually consumes.
+#[derive(Debug, Deserialize)]
+struct IssueResponse {
+    /// `fields` sub-object, carrying the `status` entry.
+    fields: IssueFields,
+}
+
+/// The single `fields.status` entry [`IssueResponse`] needs.
+#[derive(Debug, Deserialize)]
+struct IssueFields {
+    /// `fields.status` — carries both the native status name (unused by this
+    /// adapter) and its `statusCategory`, the value actually interpreted.
+    status: IssueStatus,
+}
+
+/// `fields.status` — only the `statusCategory` sub-object this adapter
+/// actually consumes.
+#[derive(Debug, Deserialize)]
+struct IssueStatus {
+    /// `fields.status.statusCategory`.
+    #[serde(rename = "statusCategory")]
+    status_category: StatusCategory,
+}
+
+/// `fields.status.statusCategory` — only the `key` field this adapter
+/// actually consumes (the value [`map_status_category`] interprets).
+#[derive(Debug, Deserialize)]
+struct StatusCategory {
+    /// e.g. `"new"`, `"indeterminate"`, `"done"` — see [`map_status_category`].
+    key: String,
+}
+
+/// Returns `true` iff `status` is Jira's signal that the presented credential
+/// was rejected (expired/invalid token, insufficient scope).
+fn is_authentication_failure(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
 }
 
 #[async_trait]
@@ -239,8 +299,61 @@ impl IssueTrackerProvider for JiraAdapter {
         &self,
         reference: &WorkItemReference,
     ) -> Result<WorkItemResolution, IssueTrackerError> {
-        let _ = reference;
-        todo!("Task 9.2 Coder: implement per this module's doc comment; reference={reference:?}")
+        // Defensive cross-project backstop (issue-tracker.md §5 point 4):
+        // Jira has no cross-project reference concept, so a
+        // `cross_project: Some(_)` reference must never reach the network —
+        // never a panic, never a silent fallback to this adapter's own
+        // `project_key`.
+        if reference.cross_project.is_some() {
+            return Ok(WorkItemResolution::NotFound);
+        }
+
+        // The token is read fresh on every call — never cached on `self`,
+        // never logged, never embedded in any error message.
+        let token = std::env::var(&self.auth_token_env).map_err(|_| {
+            IssueTrackerError::InvalidConfiguration(format!(
+                "environment variable {:?} (this Jira profile's auth_token_env) is not set",
+                self.auth_token_env
+            ))
+        })?;
+
+        let mut url = build_url_with_path_segments(
+            &self.base_url,
+            &["rest", "api", "3", "issue", &reference.key],
+        )?;
+        url.query_pairs_mut().append_pair("fields", "status");
+
+        let response = send_and_read_capped(self.client.get(url).bearer_auth(&token)).await?;
+
+        if response.status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(WorkItemResolution::NotFound);
+        }
+        if is_authentication_failure(response.status) {
+            return Err(IssueTrackerError::AuthenticationFailed(format!(
+                "jira rejected the credential for the issue request (status {})",
+                response.status
+            )));
+        }
+        if !response.status.is_success() {
+            return Err(IssueTrackerError::RequestFailed(format!(
+                "jira issue request failed with status {}",
+                response.status
+            )));
+        }
+
+        let issue: IssueResponse = serde_json::from_slice(&response.body).map_err(|err| {
+            IssueTrackerError::RequestFailed(format!("failed to parse jira issue response: {err}"))
+        })?;
+
+        let state =
+            map_status_category(&issue.fields.status.status_category.key).ok_or_else(|| {
+                IssueTrackerError::RequestFailed(format!(
+                    "unrecognised jira status category {:?}",
+                    issue.fields.status.status_category.key
+                ))
+            })?;
+
+        Ok(WorkItemResolution::Found { state })
     }
 
     /// # RED-phase skeleton
@@ -251,7 +364,7 @@ impl IssueTrackerProvider for JiraAdapter {
     /// skeleton rather than coincidentally passing before any other part of
     /// this adapter exists.
     fn kind(&self) -> TrackerKind {
-        todo!("Task 9.2 Coder: return TrackerKind::Jira")
+        TrackerKind::Jira
     }
 }
 
