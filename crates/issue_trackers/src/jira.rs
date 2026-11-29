@@ -103,7 +103,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::config::{TrackerKind, TrackerProfile};
-use crate::http::{build_hardened_client, build_url_with_path_segments, send_and_read_capped};
+use crate::http::{
+    build_hardened_client, build_url_with_path_segments, parse_tracker_response, read_auth_token,
+    send_and_read_capped,
+};
 use crate::{
     IssueTrackerError, IssueTrackerProvider, WorkItemReference, WorkItemResolution, WorkItemState,
 };
@@ -278,12 +281,6 @@ struct StatusCategory {
     key: String,
 }
 
-/// Returns `true` iff `status` is Jira's signal that the presented credential
-/// was rejected (expired/invalid token, insufficient scope).
-fn is_authentication_failure(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
-}
-
 #[async_trait]
 impl IssueTrackerProvider for JiraAdapter {
     /// # RED-phase skeleton
@@ -310,12 +307,7 @@ impl IssueTrackerProvider for JiraAdapter {
 
         // The token is read fresh on every call — never cached on `self`,
         // never logged, never embedded in any error message.
-        let token = std::env::var(&self.auth_token_env).map_err(|_| {
-            IssueTrackerError::InvalidConfiguration(format!(
-                "environment variable {:?} (this Jira profile's auth_token_env) is not set",
-                self.auth_token_env
-            ))
-        })?;
+        let token = read_auth_token(&self.auth_token_env, "Jira")?;
 
         let mut url = build_url_with_path_segments(
             &self.base_url,
@@ -328,22 +320,7 @@ impl IssueTrackerProvider for JiraAdapter {
         if response.status == reqwest::StatusCode::NOT_FOUND {
             return Ok(WorkItemResolution::NotFound);
         }
-        if is_authentication_failure(response.status) {
-            return Err(IssueTrackerError::AuthenticationFailed(format!(
-                "jira rejected the credential for the issue request (status {})",
-                response.status
-            )));
-        }
-        if !response.status.is_success() {
-            return Err(IssueTrackerError::RequestFailed(format!(
-                "jira issue request failed with status {}",
-                response.status
-            )));
-        }
-
-        let issue: IssueResponse = serde_json::from_slice(&response.body).map_err(|err| {
-            IssueTrackerError::RequestFailed(format!("failed to parse jira issue response: {err}"))
-        })?;
+        let issue: IssueResponse = parse_tracker_response(response, "jira", "issue")?;
 
         let state =
             map_status_category(&issue.fields.status.status_category.key).ok_or_else(|| {

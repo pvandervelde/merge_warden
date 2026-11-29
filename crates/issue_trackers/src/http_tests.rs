@@ -1353,6 +1353,167 @@ fn test_build_url_with_path_segments_with_no_segments_leaves_base_url_unchanged(
 }
 
 // ---------------------------------------------------------------------------
+// Tier 2: is_authentication_failure / parse_tracker_response / read_auth_token
+// (shared non-GitHub-adapter response-handling tail, extracted from
+// `azure_devops.rs`'s module-private copy in the Task 9.2 Refactor pass once
+// `jira.rs` confirmed the identical shape — see docs/catalog.md's entries)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+struct TestParsedBody {
+    value: String,
+}
+
+#[test]
+fn test_is_authentication_failure_true_for_unauthorized() {
+    assert!(is_authentication_failure(reqwest::StatusCode::UNAUTHORIZED));
+}
+
+#[test]
+fn test_is_authentication_failure_true_for_forbidden() {
+    assert!(is_authentication_failure(reqwest::StatusCode::FORBIDDEN));
+}
+
+#[test]
+fn test_is_authentication_failure_false_for_success() {
+    assert!(!is_authentication_failure(reqwest::StatusCode::OK));
+}
+
+#[test]
+fn test_is_authentication_failure_false_for_not_found() {
+    assert!(!is_authentication_failure(reqwest::StatusCode::NOT_FOUND));
+}
+
+#[test]
+fn test_is_authentication_failure_false_for_server_error() {
+    assert!(!is_authentication_failure(
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    ));
+}
+
+#[test]
+fn test_parse_tracker_response_parses_a_successful_json_body() {
+    let response = CappedResponse {
+        status: reqwest::StatusCode::OK,
+        body: br#"{"value":"ok"}"#.to_vec(),
+    };
+
+    let parsed: TestParsedBody =
+        parse_tracker_response(response, "test tracker", "widget").expect("valid JSON body");
+
+    assert_eq!(
+        parsed,
+        TestParsedBody {
+            value: "ok".to_string()
+        }
+    );
+}
+
+#[test]
+fn test_parse_tracker_response_maps_unauthorized_to_authentication_failed_naming_both_args() {
+    let response = CappedResponse {
+        status: reqwest::StatusCode::UNAUTHORIZED,
+        body: Vec::new(),
+    };
+
+    let result: Result<TestParsedBody, _> =
+        parse_tracker_response(response, "test tracker", "widget");
+
+    match result {
+        Err(IssueTrackerError::AuthenticationFailed(message)) => {
+            assert!(message.contains("test tracker"), "got: {message}");
+            assert!(message.contains("widget"), "got: {message}");
+        }
+        other => panic!("expected AuthenticationFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_parse_tracker_response_maps_forbidden_to_authentication_failed() {
+    let response = CappedResponse {
+        status: reqwest::StatusCode::FORBIDDEN,
+        body: Vec::new(),
+    };
+
+    let result: Result<TestParsedBody, _> =
+        parse_tracker_response(response, "test tracker", "widget");
+
+    assert!(matches!(
+        result,
+        Err(IssueTrackerError::AuthenticationFailed(_))
+    ));
+}
+
+#[test]
+fn test_parse_tracker_response_maps_other_non_success_to_request_failed_naming_both_args() {
+    let response = CappedResponse {
+        status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        body: Vec::new(),
+    };
+
+    let result: Result<TestParsedBody, _> =
+        parse_tracker_response(response, "test tracker", "widget");
+
+    match result {
+        Err(IssueTrackerError::RequestFailed(message)) => {
+            assert!(message.contains("test tracker"), "got: {message}");
+            assert!(message.contains("widget"), "got: {message}");
+        }
+        other => panic!("expected RequestFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_parse_tracker_response_maps_malformed_json_body_to_request_failed() {
+    let response = CappedResponse {
+        status: reqwest::StatusCode::OK,
+        body: b"not json".to_vec(),
+    };
+
+    let result: Result<TestParsedBody, _> =
+        parse_tracker_response(response, "test tracker", "widget");
+
+    assert!(matches!(result, Err(IssueTrackerError::RequestFailed(_))));
+}
+
+/// A fresh, guaranteed-unique environment variable name for a single test's
+/// token, so concurrently-running tests (the default `cargo test` behaviour)
+/// never observe each other's `std::env::set_var`/absence of it — mirrors
+/// `jira_tests.rs`'s/`azure_devops_tests.rs`'s own `test_token_env_var`
+/// helper.
+fn test_auth_token_env_var(suffix: &str) -> String {
+    format!("HTTP_TEST_READ_AUTH_TOKEN_{suffix}")
+}
+
+#[test]
+fn test_read_auth_token_returns_the_live_value_when_set() {
+    let env_var = test_auth_token_env_var("SET");
+    std::env::set_var(&env_var, "the-secret-value");
+
+    let result = read_auth_token(&env_var, "Test Tracker");
+
+    assert_eq!(result.expect("env var is set"), "the-secret-value");
+}
+
+#[test]
+fn test_read_auth_token_returns_invalid_configuration_naming_the_profile_label_when_unset() {
+    // Deliberately never set — and unique enough that no other test in this
+    // crate's suite ever sets it.
+    let env_var = test_auth_token_env_var("NEVER_SET");
+    std::env::remove_var(&env_var);
+
+    let result = read_auth_token(&env_var, "Test Tracker");
+
+    match result {
+        Err(IssueTrackerError::InvalidConfiguration(message)) => {
+            assert!(message.contains("Test Tracker"), "got: {message}");
+            assert!(message.contains(&env_var), "got: {message}");
+        }
+        other => panic!("expected InvalidConfiguration, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tier 3: property-based tests
 // ---------------------------------------------------------------------------
 

@@ -569,6 +569,105 @@ where
     Ok(())
 }
 
+/// Returns `true` iff `status` is a tracker's signal that the presented
+/// credential was rejected (expired/invalid token/PAT, insufficient scope) —
+/// shared by every non-GitHub adapter's response-handling tail, alongside
+/// [`parse_tracker_response`].
+///
+/// Extracted (Task 9.2 Refactor pass) from `azure_devops.rs`'s
+/// module-private copy once `jira.rs` (Task 9.2) confirmed the identical
+/// 401-or-403 predicate applies verbatim to a second tracker — see
+/// `docs/catalog.md` and `.llm/findings/multiple-issue-trackers.md`'s Task
+/// 9.2 Refactor entry for the before/after.
+pub fn is_authentication_failure(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
+}
+
+/// Shared tail of every non-GitHub adapter's `resolve` response handling,
+/// for a response whose 404 semantics (if any) have *already* been decided
+/// by the caller before this function is ever reached — 404 is the one axis
+/// that genuinely differs per adapter/call (e.g. Azure DevOps's work-item
+/// call maps 404 to [`WorkItemResolution::NotFound`][crate::WorkItemResolution::NotFound],
+/// while its second, work-item-type call deliberately does not, since the
+/// work item itself was already found by the first call; Jira's single call
+/// maps 404 to `NotFound` directly) — so this function takes no 404 opinion
+/// at all and must only ever be called once the caller's own 404 branch has
+/// already returned.
+///
+/// Checks `response.status` for an authentication failure (401/403 →
+/// [`IssueTrackerError::AuthenticationFailed`]) or any other non-2xx (→
+/// [`IssueTrackerError::RequestFailed`]), then deserializes `response.body`
+/// as `T` (parse failure → `RequestFailed` as well). `tracker_name` (e.g.
+/// `"azure devops"`/`"jira"`) and `request_name` (e.g.
+/// `"work-item"`/`"work-item-type"`/`"issue"`) are both interpolated into
+/// every error message, so a caller issuing more than one outbound call per
+/// `resolve` (Azure DevOps) can still tell which call failed from the
+/// message alone.
+///
+/// Extracted (Task 9.2 Refactor pass) from `azure_devops.rs`'s
+/// module-private `parse_tracker_response` (originally added in the Task 9.1
+/// Refactor pass to remove a within-file duplication between that adapter's
+/// two sequential calls) into this shared location once `jira.rs`'s
+/// equivalent inline logic (Task 9.2) confirmed the exact same shape, modulo
+/// only the `tracker_name`/`request_name` string literals — see
+/// `docs/catalog.md` and `.llm/findings/multiple-issue-trackers.md`'s Task
+/// 9.2 Refactor entry. Deliberately does *not* take over the 404 decision
+/// itself (see above) — forcing every adapter through a single
+/// 404-interpretation callback was considered and rejected as an awkward fit
+/// for Azure DevOps's genuinely two-call, disagreeing-404-semantics shape.
+pub fn parse_tracker_response<T: serde::de::DeserializeOwned>(
+    response: CappedResponse,
+    tracker_name: &str,
+    request_name: &str,
+) -> Result<T, IssueTrackerError> {
+    if is_authentication_failure(response.status) {
+        return Err(IssueTrackerError::AuthenticationFailed(format!(
+            "{tracker_name} rejected the credential for the {request_name} request (status {})",
+            response.status
+        )));
+    }
+    if !response.status.is_success() {
+        return Err(IssueTrackerError::RequestFailed(format!(
+            "{tracker_name} {request_name} request failed with status {}",
+            response.status
+        )));
+    }
+    serde_json::from_slice(&response.body).map_err(|err| {
+        IssueTrackerError::RequestFailed(format!(
+            "failed to parse {tracker_name} {request_name} response: {err}"
+        ))
+    })
+}
+
+/// Reads the environment variable named `auth_token_env` fresh — never
+/// cached, never logged, never embedded in any error message — returning
+/// [`IssueTrackerError::InvalidConfiguration`] naming `profile_label` (e.g.
+/// `"Azure DevOps"`/`"Jira"`) if it is unset. No network call is ever
+/// attempted before this check.
+///
+/// Every non-GitHub adapter's struct holds only the environment-variable
+/// *name* on `self` (never the secret value); this is the single place that
+/// name is actually resolved to the live secret, at `resolve`-call time,
+/// immediately before the result is handed to `reqwest`'s own
+/// `basic_auth`/`bearer_auth` (which this crate never constructs by hand).
+///
+/// Extracted (Task 9.2 Refactor pass) once `jira.rs` (Task 9.2) confirmed
+/// the identical read-fresh-and-map-to-`InvalidConfiguration` pattern first
+/// established by `azure_devops.rs` (Task 9.1) — a single call site provided
+/// no duplication-removal benefit at the time of the Task 9.1 Refactor pass;
+/// a second call site does. See `docs/catalog.md` and
+/// `.llm/findings/multiple-issue-trackers.md`'s Task 9.2 Refactor entry.
+pub fn read_auth_token(
+    auth_token_env: &str,
+    profile_label: &str,
+) -> Result<String, IssueTrackerError> {
+    std::env::var(auth_token_env).map_err(|_| {
+        IssueTrackerError::InvalidConfiguration(format!(
+            "environment variable {auth_token_env:?} (this {profile_label} profile's auth_token_env) is not set"
+        ))
+    })
+}
+
 #[cfg(test)]
 #[path = "http_tests.rs"]
 mod tests;

@@ -49,7 +49,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::config::{TrackerKind, TrackerProfile};
-use crate::http::{build_hardened_client, build_url_with_path_segments, send_and_read_capped};
+use crate::http::{
+    build_hardened_client, build_url_with_path_segments, parse_tracker_response, read_auth_token,
+    send_and_read_capped,
+};
 use crate::{
     IssueTrackerError, IssueTrackerProvider, WorkItemReference, WorkItemResolution, WorkItemState,
 };
@@ -249,48 +252,6 @@ fn build_request_url(base_url: &str, segments: &[&str]) -> Result<reqwest::Url, 
     Ok(url)
 }
 
-/// Returns `true` iff `status` is Azure DevOps's signal that the presented
-/// credential was rejected (expired/invalid PAT, insufficient scope) —
-/// shared between both of [`AzureDevOpsAdapter::resolve`]'s sequential
-/// calls, since either can fail authentication independently.
-fn is_authentication_failure(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
-}
-
-/// Shared tail of [`AzureDevOpsAdapter::resolve`]'s two sequential calls,
-/// once each call's own, disagreeing 404 handling has already been applied
-/// by the caller (the work-item call maps 404 to `Ok(WorkItemResolution::NotFound)`
-/// before reaching this function at all; the work-item-type call does not —
-/// see the inline comment at that call site): checks `response.status` for
-/// an authentication failure (401/403 → [`IssueTrackerError::AuthenticationFailed`],
-/// naming `request_name` in the message) or any other non-2xx
-/// (→ [`IssueTrackerError::RequestFailed`]), then deserializes `response.body`
-/// as `T` (parse failure → `RequestFailed` as well). `request_name` (e.g.
-/// `"work-item"` / `"work-item-type"`) is interpolated into every error
-/// message so a caller can tell which of the two calls failed.
-fn parse_tracker_response<T: serde::de::DeserializeOwned>(
-    response: crate::http::CappedResponse,
-    request_name: &str,
-) -> Result<T, IssueTrackerError> {
-    if is_authentication_failure(response.status) {
-        return Err(IssueTrackerError::AuthenticationFailed(format!(
-            "azure devops rejected the credential for the {request_name} request (status {})",
-            response.status
-        )));
-    }
-    if !response.status.is_success() {
-        return Err(IssueTrackerError::RequestFailed(format!(
-            "azure devops {request_name} request failed with status {}",
-            response.status
-        )));
-    }
-    serde_json::from_slice(&response.body).map_err(|err| {
-        IssueTrackerError::RequestFailed(format!(
-            "failed to parse azure devops {request_name} response: {err}"
-        ))
-    })
-}
-
 #[async_trait]
 impl IssueTrackerProvider for AzureDevOpsAdapter {
     async fn resolve(
@@ -308,12 +269,7 @@ impl IssueTrackerProvider for AzureDevOpsAdapter {
 
         // The PAT is read fresh on every call — never cached on `self`,
         // never logged, never embedded in any error message.
-        let pat = std::env::var(&self.auth_token_env).map_err(|_| {
-            IssueTrackerError::InvalidConfiguration(format!(
-                "environment variable {:?} (this Azure DevOps profile's auth_token_env) is not set",
-                self.auth_token_env
-            ))
-        })?;
+        let pat = read_auth_token(&self.auth_token_env, "Azure DevOps")?;
 
         let work_item_url = build_request_url(
             &self.base_url,
@@ -332,7 +288,8 @@ impl IssueTrackerProvider for AzureDevOpsAdapter {
         if work_item_response.status == reqwest::StatusCode::NOT_FOUND {
             return Ok(WorkItemResolution::NotFound);
         }
-        let work_item: WorkItemResponse = parse_tracker_response(work_item_response, "work-item")?;
+        let work_item: WorkItemResponse =
+            parse_tracker_response(work_item_response, "azure devops", "work-item")?;
 
         let work_item_type_url = build_request_url(
             &self.base_url,
@@ -358,7 +315,7 @@ impl IssueTrackerProvider for AzureDevOpsAdapter {
         // was already found by the first call, so a missing work-item-type
         // is an infrastructure anomaly, not "work item not found".
         let work_item_type: WorkItemTypeResponse =
-            parse_tracker_response(work_item_type_response, "work-item-type")?;
+            parse_tracker_response(work_item_type_response, "azure devops", "work-item-type")?;
 
         let category = work_item_type
             .states
