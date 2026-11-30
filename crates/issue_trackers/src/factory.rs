@@ -64,6 +64,14 @@ fn resolve_profile<'a>(
     })
 }
 
+/// Upcasts any concrete adapter to the `Box<dyn IssueTrackerProvider>` every
+/// arm of [`build_non_github_provider`] returns on success, so the
+/// `Box::new(adapter) as Box<dyn IssueTrackerProvider>` cast is written once
+/// instead of once per adapter's `new()` call.
+fn boxed_provider<P: IssueTrackerProvider + 'static>(adapter: P) -> Box<dyn IssueTrackerProvider> {
+    Box::new(adapter)
+}
+
 /// Builds the non-GitHub [`IssueTrackerProvider`] adapter selected by
 /// `config`, from `config` and the operator's `profiles` map alone.
 ///
@@ -95,7 +103,7 @@ pub fn build_non_github_provider(
         } => Some(
             resolve_profile(profiles, profile).and_then(|tracker_profile| {
                 AzureDevOpsAdapter::new(tracker_profile, organization.clone(), project.clone())
-                    .map(|adapter| Box::new(adapter) as Box<dyn IssueTrackerProvider>)
+                    .map(boxed_provider)
             }),
         ),
         TrackerConfig::Jira {
@@ -103,8 +111,7 @@ pub fn build_non_github_provider(
             project_key,
         } => Some(
             resolve_profile(profiles, profile).and_then(|tracker_profile| {
-                JiraAdapter::new(tracker_profile, project_key.clone())
-                    .map(|adapter| Box::new(adapter) as Box<dyn IssueTrackerProvider>)
+                JiraAdapter::new(tracker_profile, project_key.clone()).map(boxed_provider)
             }),
         ),
         TrackerConfig::GitLab {
@@ -112,14 +119,12 @@ pub fn build_non_github_provider(
             project_path,
         } => Some(
             resolve_profile(profiles, profile).and_then(|tracker_profile| {
-                GitLabAdapter::new(tracker_profile, project_path.clone())
-                    .map(|adapter| Box::new(adapter) as Box<dyn IssueTrackerProvider>)
+                GitLabAdapter::new(tracker_profile, project_path.clone()).map(boxed_provider)
             }),
         ),
         TrackerConfig::Linear { profile, team_key } => Some(
             resolve_profile(profiles, profile).and_then(|tracker_profile| {
-                LinearAdapter::new(tracker_profile, team_key.clone())
-                    .map(|adapter| Box::new(adapter) as Box<dyn IssueTrackerProvider>)
+                LinearAdapter::new(tracker_profile, team_key.clone()).map(boxed_provider)
             }),
         ),
     }
