@@ -4,16 +4,18 @@
 //! # Intent
 //!
 //! - Tier 1 (specification): the GitHub/GitHubRepository `None` short-circuit,
-//!   and the Task-9-placeholder `Some(Err(_))` shape for each of the four
-//!   non-GitHub kinds.
+//!   and the `Some(Err(InvalidConfiguration(_)))` shape produced for each of
+//!   the four non-GitHub kinds when `profiles` does not contain the named
+//!   profile.
 //! - Tier 2 (adversarial/boundary): an empty/unrelated `profiles` map must
-//!   not panic; every non-GitHub kind must independently reach the
-//!   placeholder arm (a stub that only handles one kind and panics or loops
-//!   forever on the others would be caught); the function must never
-//!   produce `Some(Ok(_))` today (a premature/hardcoded "success" stub would
-//!   be caught); and a `GitHubRepository` variant with distinct `owner`/
-//!   `repo` values must still hit the `None` path (a stub that only
-//!   recognises bare `TrackerConfig::GitHub` would be caught).
+//!   not panic; every non-GitHub kind must independently reach its own
+//!   profile-lookup arm (a stub that only handles one kind and panics or
+//!   loops forever on the others would be caught); the function must never
+//!   produce `Some(Ok(_))` for an unresolvable profile (a premature/
+//!   hardcoded "success" stub would be caught); and a `GitHubRepository`
+//!   variant with distinct `owner`/`repo` values must still hit the `None`
+//!   path (a stub that only recognises bare `TrackerConfig::GitHub` would be
+//!   caught).
 //! - Tier 3 (property): for arbitrary profile-map/identifier combinations,
 //!   the function never panics and always classifies GitHub-shaped configs
 //!   as `None` and non-GitHub-shaped configs as `Some(Err(_))`.
@@ -44,26 +46,11 @@ use crate::config::{TrackerKind, TrackerProfile};
 use crate::IssueTrackerError;
 
 /// Shared empty profile map for tests that don't care about profile
-/// resolution — Task 8's placeholder arms never need to resolve a profile
-/// for real.
+/// resolution -- any non-GitHub `config` passed alongside this map hits the
+/// "unknown profile" branch of `resolve_profile`, since no name can ever be
+/// found in an empty map.
 fn no_profiles() -> HashMap<String, TrackerProfile> {
     HashMap::new()
-}
-
-/// Asserts `result` is `Some(Err(IssueTrackerError::RequestFailed(_)))` --
-/// written without ever `{:?}`-formatting the `Ok` payload, since
-/// `Box<dyn IssueTrackerProvider>` does not (and should not) implement
-/// `Debug`. `context` is included in every failure message for readability.
-fn assert_placeholder_request_failed(
-    result: Option<Result<Box<dyn IssueTrackerProvider>, IssueTrackerError>>,
-    context: &str,
-) {
-    match result {
-        Some(Err(IssueTrackerError::RequestFailed(_))) => {}
-        Some(Ok(_)) => panic!("{context}: expected Some(Err(RequestFailed(_))), got Some(Ok(_))"),
-        Some(Err(other)) => panic!("{context}: expected RequestFailed, got Err({other})"),
-        None => panic!("{context}: expected Some(_), got None"),
-    }
 }
 
 /// Inserts a single well-formed `profile` under `name` into a fresh profile
@@ -176,7 +163,10 @@ fn test_build_non_github_provider_returns_none_for_tracker_config_github_reposit
 }
 
 #[test]
-fn test_build_non_github_provider_returns_placeholder_err_for_azure_devops() {
+fn test_build_non_github_provider_returns_invalid_configuration_for_azure_devops_unknown_profile() {
+    // Superseded by Task 9.6: with no matching profile in `profiles`, this
+    // now surfaces as `InvalidConfiguration` (unknown profile name), not the
+    // Task 8 placeholder's `RequestFailed`.
     let config = TrackerConfig::AzureDevOps {
         profile: "ado_internal".to_string(),
         organization: "my-collection".to_string(),
@@ -185,11 +175,11 @@ fn test_build_non_github_provider_returns_placeholder_err_for_azure_devops() {
 
     let result = build_non_github_provider(&config, &no_profiles());
 
-    assert_placeholder_request_failed(result, "azure_devops");
+    assert_invalid_configuration(result, "azure_devops");
 }
 
 #[test]
-fn test_build_non_github_provider_returns_placeholder_err_for_jira() {
+fn test_build_non_github_provider_returns_invalid_configuration_for_jira_unknown_profile() {
     let config = TrackerConfig::Jira {
         profile: "jira_support".to_string(),
         project_key: "PROJ".to_string(),
@@ -197,11 +187,11 @@ fn test_build_non_github_provider_returns_placeholder_err_for_jira() {
 
     let result = build_non_github_provider(&config, &no_profiles());
 
-    assert_placeholder_request_failed(result, "jira");
+    assert_invalid_configuration(result, "jira");
 }
 
 #[test]
-fn test_build_non_github_provider_returns_placeholder_err_for_gitlab() {
+fn test_build_non_github_provider_returns_invalid_configuration_for_gitlab_unknown_profile() {
     let config = TrackerConfig::GitLab {
         profile: "gitlab_main".to_string(),
         project_path: "group/project".to_string(),
@@ -209,11 +199,11 @@ fn test_build_non_github_provider_returns_placeholder_err_for_gitlab() {
 
     let result = build_non_github_provider(&config, &no_profiles());
 
-    assert_placeholder_request_failed(result, "gitlab");
+    assert_invalid_configuration(result, "gitlab");
 }
 
 #[test]
-fn test_build_non_github_provider_returns_placeholder_err_for_linear() {
+fn test_build_non_github_provider_returns_invalid_configuration_for_linear_unknown_profile() {
     let config = TrackerConfig::Linear {
         profile: "linear_main".to_string(),
         team_key: "ENG".to_string(),
@@ -221,7 +211,7 @@ fn test_build_non_github_provider_returns_placeholder_err_for_linear() {
 
     let result = build_non_github_provider(&config, &no_profiles());
 
-    assert_placeholder_request_failed(result, "linear");
+    assert_invalid_configuration(result, "linear");
 }
 
 // ---------------------------------------------------------------------------
@@ -310,9 +300,12 @@ fn test_build_non_github_provider_never_returns_some_ok_today() {
 }
 
 #[test]
-fn test_build_non_github_provider_each_kind_independently_reaches_placeholder_arm() {
-    // A stub that special-cases only one non-GitHub kind (e.g. matching only
-    // `AzureDevOps` and falling through to `None` or panicking for the rest)
+fn test_build_non_github_provider_each_kind_independently_reaches_its_own_profile_lookup() {
+    // Superseded by Task 9.6: each kind's real arm must independently reach
+    // `resolve_profile` and reject the unknown profile name "p" with
+    // `InvalidConfiguration` -- a stub that special-cases only one
+    // non-GitHub kind (e.g. matching only `AzureDevOps` and falling through
+    // to `None`, panicking, or returning some other error for the rest)
     // would fail at least one of these four assertions.
     assert!(matches!(
         build_non_github_provider(
@@ -323,7 +316,7 @@ fn test_build_non_github_provider_each_kind_independently_reaches_placeholder_ar
             },
             &no_profiles(),
         ),
-        Some(Err(IssueTrackerError::RequestFailed(_)))
+        Some(Err(IssueTrackerError::InvalidConfiguration(_)))
     ));
     assert!(matches!(
         build_non_github_provider(
@@ -333,7 +326,7 @@ fn test_build_non_github_provider_each_kind_independently_reaches_placeholder_ar
             },
             &no_profiles(),
         ),
-        Some(Err(IssueTrackerError::RequestFailed(_)))
+        Some(Err(IssueTrackerError::InvalidConfiguration(_)))
     ));
     assert!(matches!(
         build_non_github_provider(
@@ -343,7 +336,7 @@ fn test_build_non_github_provider_each_kind_independently_reaches_placeholder_ar
             },
             &no_profiles(),
         ),
-        Some(Err(IssueTrackerError::RequestFailed(_)))
+        Some(Err(IssueTrackerError::InvalidConfiguration(_)))
     ));
     assert!(matches!(
         build_non_github_provider(
@@ -353,7 +346,7 @@ fn test_build_non_github_provider_each_kind_independently_reaches_placeholder_ar
             },
             &no_profiles(),
         ),
-        Some(Err(IssueTrackerError::RequestFailed(_)))
+        Some(Err(IssueTrackerError::InvalidConfiguration(_)))
     ));
 }
 
