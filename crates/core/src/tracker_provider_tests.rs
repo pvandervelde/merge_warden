@@ -376,7 +376,14 @@ fn test_resolve_tracker_provider_never_uses_github_default_for_non_github_kind()
 }
 
 #[test]
-fn test_resolve_tracker_provider_propagates_factory_placeholder_error_for_non_github_kind() {
+fn test_resolve_tracker_provider_propagates_factory_unknown_profile_error_for_non_github_kind() {
+    // Task 9.6 wired the real `azure_devops` adapter into the factory; an
+    // unknown profile name (as here, against an empty profile map) now
+    // surfaces as `InvalidConfiguration` naming the unknown profile, not the
+    // Task 8 placeholder `RequestFailed`. This test only confirms the error
+    // still propagates through `resolve_tracker_provider` unchanged -- it
+    // does not re-test the factory's own profile-lookup logic, which is
+    // covered directly in `crates/issue_trackers/src/factory_tests.rs`.
     let config = TrackerConfig::AzureDevOps {
         profile: "ado_internal".to_string(),
         organization: "my-collection".to_string(),
@@ -386,10 +393,10 @@ fn test_resolve_tracker_provider_propagates_factory_placeholder_error_for_non_gi
     let result = resolve_tracker_provider(&config, &no_profiles(), None);
 
     match result {
-        Err(IssueTrackerError::RequestFailed(_)) => {}
-        Ok(_) => panic!("expected Err(RequestFailed(_)) propagated from the factory, got Ok(_)"),
+        Err(IssueTrackerError::InvalidConfiguration(_)) => {}
+        Ok(_) => panic!("expected Err(InvalidConfiguration(_)) propagated from the factory, got Ok(_)"),
         Err(other) => {
-            panic!("expected RequestFailed(_) propagated from the factory, got Err({other})")
+            panic!("expected InvalidConfiguration(_) propagated from the factory, got Err({other})")
         }
     }
 }
