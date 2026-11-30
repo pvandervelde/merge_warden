@@ -789,6 +789,32 @@ fn test_is_blocked_address_rejects_nat64_encoded_loopback_address() {
     assert_blocked(v6([0x0064, 0xff9b, 0, 0, 0, 0, 0x7f00, 0x0001]));
 }
 
+/// Direct, exact-octet test of `ipv4_from_segments` (mutation-kill test —
+/// cargo-mutants found this uncaught via every `is_blocked_address`-level
+/// legacy-encoding test above: each of those probes a loopback/private/
+/// public *address*, and every one of them happens to use a `low` segment
+/// of `0x0001` or a `high`/`low` segment whose mutated-vs-correct octet
+/// value still falls inside the same blocked/allowed verdict — e.g.
+/// swapping `(high & 0xff)` for `(high | 0xff)` turns octet 2 of
+/// `127.0.0.1` into `255`, but `127.255.0.1` is *still* loopback, so the
+/// mutant is invisible at the `is_blocked_address` level even though the
+/// extracted byte is wrong). Using four segment values with no shared
+/// nibble (`0x1234`, `0x5678`) means every one of `ipv4_from_segments`'s
+/// four extraction expressions (`>>`/`<<`, `&`/`|`/`^`, for both `high` and
+/// `low`) produces a provably distinct wrong octet under every mutation
+/// cargo-mutants generates for this function, regardless of any blocked-
+/// range coincidence.
+#[test]
+fn test_ipv4_from_segments_extracts_the_exact_octets_from_distinct_nibbles() {
+    let addr = ipv4_from_segments(0x1234, 0x5678);
+    assert_eq!(
+        addr,
+        Ipv4Addr::new(0x12, 0x34, 0x56, 0x78),
+        "expected the high segment's two bytes and the low segment's two bytes to be extracted \
+         verbatim, in order, as the four IPv4 octets"
+    );
+}
+
 // Broadcast (`255.255.255.255`) and multicast (`224.0.0.0/4` IPv4,
 // `ff00::/8` IPv6) are not in the literal §6 point-3 range list either, but
 // a TCP connect to any of them isn't a meaningful way to reach an internal
