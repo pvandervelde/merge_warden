@@ -23,26 +23,46 @@
 //! cheaply distinguish "this isn't my job, ask the GitHub path" from "I
 //! tried and failed" without inspecting the config a second time.
 //!
-//! # Why the non-GitHub arms currently return a placeholder `Err`
+//! # Real adapter construction (Task 9.6)
 //!
-//! Task 9 has not yet landed `azure_devops`/`jira`/`gitlab`/`linear` adapter
-//! implementations. Per tasks.md's own note for Task 8's factory, each of
-//! those four arms is expected, transient WIP: it returns
-//! `Some(Err(IssueTrackerError::RequestFailed(_)))` rather than constructing
-//! a real adapter. `RequestFailed` (not `InvalidConfiguration`) is the
-//! deliberate choice here: "the adapter for this kind doesn't exist yet" is
-//! an operational/transient condition from the caller's perspective (retrying
-//! later, after a deploy that lands Task 9, resolves it), not a malformed
-//! configuration — the `TrackerConfig`/`TrackerProfile` pairing itself may be
-//! perfectly valid. `profiles` is already accepted by this signature (even
-//! though today's placeholder body does not need to inspect it) so Task 9's
-//! landing does not have to change this function's signature — only its body
-//! — which is exactly the forward-compatibility Task 8.5 asks for.
+//! Each non-GitHub arm now looks up its named `profile` in the operator's
+//! `profiles` map and constructs the matching adapter:
+//!
+//! - An unknown profile name is [`IssueTrackerError::InvalidConfiguration`],
+//!   raised directly by this function (there is no adapter to delegate the
+//!   check to — the profile does not exist at all).
+//! - A profile that exists but is the wrong [`TrackerProfile`] variant for
+//!   the selected [`TrackerConfig`] kind (e.g. a `Jira` config naming a
+//!   profile that is actually `TrackerProfile::AzureDevOps`), or a profile
+//!   whose `base_url` is not `https://`, surfaces as
+//!   [`IssueTrackerError::InvalidConfiguration`] too — but that check is
+//!   performed by the adapter's own `new()` (and, beneath it,
+//!   `build_hardened_client`), never reimplemented here. This function only
+//!   resolves the profile name; it trusts the adapter constructor to reject
+//!   a mismatched or malformed profile.
 
 use std::collections::HashMap;
 
+use crate::azure_devops::AzureDevOpsAdapter;
 use crate::config::{TrackerConfig, TrackerProfile};
+use crate::gitlab::GitLabAdapter;
+use crate::jira::JiraAdapter;
+use crate::linear::LinearAdapter;
 use crate::{IssueTrackerError, IssueTrackerProvider};
+
+/// Looks up `profile_name` in `profiles`, returning
+/// [`IssueTrackerError::InvalidConfiguration`] (naming the unknown profile)
+/// if absent. Shared by every non-GitHub arm of
+/// [`build_non_github_provider`] so the "unknown profile" error message and
+/// classification stay consistent across all four tracker kinds.
+fn resolve_profile<'a>(
+    profiles: &'a HashMap<String, TrackerProfile>,
+    profile_name: &str,
+) -> Result<&'a TrackerProfile, IssueTrackerError> {
+    profiles.get(profile_name).ok_or_else(|| {
+        IssueTrackerError::InvalidConfiguration(format!("unknown tracker profile {profile_name:?}"))
+    })
+}
 
 /// Builds the non-GitHub [`IssueTrackerProvider`] adapter selected by
 /// `config`, from `config` and the operator's `profiles` map alone.
@@ -53,29 +73,55 @@ use crate::{IssueTrackerError, IssueTrackerProvider};
 ///   [`TrackerConfig::GitHubRepository`]; this function never handles the
 ///   GitHub case. Callers must fall back to the GitHub-specific selection
 ///   path for those two variants.
-/// - `Some(Err(IssueTrackerError::RequestFailed(_)))` — `config` named one of
-///   the four non-GitHub kinds, but the real adapter does not exist yet
-///   (Task 9). Expected, transient WIP state; see the module doc comment.
-/// - `Some(Ok(Box<dyn IssueTrackerProvider>))` — reserved for Task 9's actual
-///   adapter construction; never produced by this function's current body.
+/// - `Some(Err(IssueTrackerError::InvalidConfiguration(_)))` — `config` named
+///   one of the four non-GitHub kinds, but the named `profile` does not
+///   exist in `profiles`, is the wrong [`TrackerProfile`] kind, or has a
+///   non-`https://` `base_url`. See the module doc comment for which checks
+///   this function performs directly versus which it delegates to the
+///   adapter's own `new()`.
+/// - `Some(Ok(Box<dyn IssueTrackerProvider>))` — `config` named one of the
+///   four non-GitHub kinds and its `profile` resolved to a matching,
+///   well-formed [`TrackerProfile`]; the constructed adapter is returned.
 pub fn build_non_github_provider(
     config: &TrackerConfig,
     profiles: &HashMap<String, TrackerProfile>,
 ) -> Option<Result<Box<dyn IssueTrackerProvider>, IssueTrackerError>> {
-    // Task 9 will need `profiles` to resolve the named profile into a real
-    // adapter's connection details; today's placeholder arms don't inspect
-    // it yet (see the module doc comment), but it is already threaded
-    // through so Task 9's landing only has to change this function's body.
-    let _ = profiles;
-
     match config {
         TrackerConfig::GitHub | TrackerConfig::GitHubRepository { .. } => None,
-        TrackerConfig::AzureDevOps { .. }
-        | TrackerConfig::Jira { .. }
-        | TrackerConfig::GitLab { .. }
-        | TrackerConfig::Linear { .. } => Some(Err(IssueTrackerError::RequestFailed(
-            "adapter not yet implemented".to_string(),
-        ))),
+        TrackerConfig::AzureDevOps {
+            profile,
+            organization,
+            project,
+        } => Some(
+            resolve_profile(profiles, profile).and_then(|tracker_profile| {
+                AzureDevOpsAdapter::new(tracker_profile, organization.clone(), project.clone())
+                    .map(|adapter| Box::new(adapter) as Box<dyn IssueTrackerProvider>)
+            }),
+        ),
+        TrackerConfig::Jira {
+            profile,
+            project_key,
+        } => Some(
+            resolve_profile(profiles, profile).and_then(|tracker_profile| {
+                JiraAdapter::new(tracker_profile, project_key.clone())
+                    .map(|adapter| Box::new(adapter) as Box<dyn IssueTrackerProvider>)
+            }),
+        ),
+        TrackerConfig::GitLab {
+            profile,
+            project_path,
+        } => Some(
+            resolve_profile(profiles, profile).and_then(|tracker_profile| {
+                GitLabAdapter::new(tracker_profile, project_path.clone())
+                    .map(|adapter| Box::new(adapter) as Box<dyn IssueTrackerProvider>)
+            }),
+        ),
+        TrackerConfig::Linear { profile, team_key } => Some(
+            resolve_profile(profiles, profile).and_then(|tracker_profile| {
+                LinearAdapter::new(tracker_profile, team_key.clone())
+                    .map(|adapter| Box::new(adapter) as Box<dyn IssueTrackerProvider>)
+            }),
+        ),
     }
 }
 
