@@ -59,12 +59,11 @@ lazy_static! {
     /// constructed per event, which would defeat the cache's whole purpose
     /// (issue-tracker.md §8 — "in-memory, per-process").
     ///
-    /// `#[allow(dead_code)]`: not yet called from any production call site —
-    /// wiring this into `check_work_item_reference`'s `verify_exists = true`
-    /// resolve/aggregate loop is Task 10.4/10.5's responsibility (currently
-    /// a `todo!()` stub). Exercised directly by `merge_warden_issue_trackers::cache`'s
-    /// own unit tests in the meantime.
-    #[allow(dead_code)]
+    /// Wired in for real (Task 10.4): consulted by
+    /// `crate::checks::check_work_item_reference`'s `verify_exists = true`
+    /// resolve/aggregate loop for every [`CappedReference::ToResolve`]
+    /// entry. Also exercised directly by
+    /// `merge_warden_issue_trackers::cache`'s own unit tests.
     pub(crate) static ref WORK_ITEM_RESOLUTION_CACHE: WorkItemResolutionCache =
         WorkItemResolutionCache::new();
 }
@@ -84,10 +83,8 @@ lazy_static! {
 /// repositories' identical-looking references (e.g. both referencing
 /// `"#42"`) colliding in the process-wide cache.
 ///
-/// `#[allow(dead_code)]`: see [`WORK_ITEM_RESOLUTION_CACHE`]'s own doc
-/// comment — not yet called until Task 10.4/10.5 wires the resolve/aggregate
-/// loop in for real.
-#[allow(dead_code)]
+/// Wired in for real (Task 10.4): see [`WORK_ITEM_RESOLUTION_CACHE`]'s own
+/// doc comment.
 pub(crate) fn tracker_identity(
     tracker: &TrackerConfig,
     profiles: &HashMap<String, TrackerProfile>,
@@ -132,7 +129,6 @@ pub(crate) fn tracker_identity(
 /// is rejected by `validate_tracker_configuration` long before
 /// `tracker_identity` would ever be called with it in practice) or is a
 /// [`TrackerProfile::Linear`] (which has no `base_url` field at all).
-#[allow(dead_code)]
 fn profile_base_url(profiles: &HashMap<String, TrackerProfile>, profile_name: &str) -> String {
     match profiles.get(profile_name) {
         Some(TrackerProfile::AzureDevOps { base_url, .. })

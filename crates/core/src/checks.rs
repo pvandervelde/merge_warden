@@ -11,7 +11,10 @@
 
 use crate::{
     config::{BypassRule, CurrentPullRequestValidationConfiguration, VALID_PR_TYPES},
-    issue_tracking::{IssueTrackerProvider, WorkItemReference},
+    issue_tracking::{
+        IssueTrackerError, IssueTrackerProvider, WorkItemReference, WorkItemResolution,
+        WorkItemState,
+    },
     size::PrSizeInfo,
     validation_result::{BypassInfo, BypassRuleType, ValidationResult},
 };
@@ -1278,18 +1281,119 @@ pub async fn check_work_item_reference(
         };
     }
 
-    // Task 10.4/10.5 (resolve + aggregate): deliberately left as a stub for
-    // the RED phase — these parameters are reserved for the real
-    // implementation (cap_work_item_references, resolve_tracker_provider,
-    // WORK_ITEM_RESOLUTION_CACHE.get_or_resolve, and the first-non-Open
-    // aggregation rule documented on this function's own doc comment).
-    let _ = (repo_owner, repo_name, github_tracker_provider);
-    todo!(
-        "Task 10.4/10.5: resolve {} extracted work-item reference(s) against the \
-         configured tracker and aggregate per the first-non-Open rule documented on \
-         check_work_item_reference's own doc comment",
-        extracted.len()
+    // Task 10.4: resolve the configured tracker provider once for this
+    // call, before resolving any individual reference. A failure here (no
+    // GitHub default injected for a GitHub-kind tracker, or the
+    // non-GitHub factory rejecting the tracker/profile combination) is
+    // reference-independent — every extracted reference would hit the
+    // identical error — so it is mapped and returned immediately rather
+    // than attempted once per reference.
+    let resolved_provider = match crate::tracker_provider::resolve_tracker_provider(
+        &current_configuration.tracker,
+        &current_configuration.tracker_profiles,
+        github_tracker_provider,
+    ) {
+        Ok(provider) => provider,
+        Err(e) => {
+            return WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(tracker_error_to_outcome(&e)),
+            };
+        }
+    };
+    let provider = resolved_provider.as_provider();
+
+    // Task 10.4: enforce the per-event reference-count cap, then resolve
+    // every capped reference in extraction order. `ToResolve` entries are
+    // resolved through the process-wide resolution cache; `PreResolvedNotFound`
+    // entries never touch the cache or the tracker at all.
+    let capped = crate::tracker_provider::cap_work_item_references(&extracted);
+    let identity = crate::tracker_provider::tracker_identity(
+        &current_configuration.tracker,
+        &current_configuration.tracker_profiles,
+        repo_owner,
+        repo_name,
     );
+
+    let mut resolutions: Vec<Result<WorkItemResolution, IssueTrackerError>> =
+        Vec::with_capacity(capped.len());
+    for capped_reference in &capped {
+        let resolution = match capped_reference {
+            crate::tracker_provider::CappedReference::ToResolve(reference) => {
+                crate::tracker_provider::WORK_ITEM_RESOLUTION_CACHE
+                    .get_or_resolve(&identity, provider, reference)
+                    .await
+            }
+            crate::tracker_provider::CappedReference::PreResolvedNotFound(_) => {
+                Ok(WorkItemResolution::NotFound)
+            }
+        };
+        resolutions.push(resolution);
+    }
+
+    // Task 10.5 (aggregation rule): pass iff AT LEAST ONE resolved
+    // reference is `Found { state: Open }`; otherwise report the FIRST
+    // non-Open outcome encountered, in extraction order — never the
+    // "worst" or "best" outcome among several.
+    let passes = resolutions.iter().any(|resolution| {
+        matches!(
+            resolution,
+            Ok(WorkItemResolution::Found {
+                state: WorkItemState::Open
+            })
+        )
+    });
+
+    if passes {
+        return WorkItemValidationResult {
+            validation: ValidationResult::valid(),
+            outcome: None,
+        };
+    }
+
+    let outcome = resolutions
+        .into_iter()
+        .find_map(|resolution| match resolution {
+            Ok(WorkItemResolution::Found {
+                state: WorkItemState::Open,
+            }) => None,
+            Ok(WorkItemResolution::Found {
+                state: WorkItemState::Closed,
+            }) => Some(WorkItemOutcome::Closed),
+            Ok(WorkItemResolution::NotFound) => Some(WorkItemOutcome::NotFound),
+            Err(e) => Some(tracker_error_to_outcome(&e)),
+        });
+
+    WorkItemValidationResult {
+        validation: ValidationResult::invalid(),
+        outcome,
+    }
+}
+
+/// Maps an [`IssueTrackerError`] surfaced either by
+/// [`crate::tracker_provider::resolve_tracker_provider`] itself or by a
+/// resolved provider's own [`IssueTrackerProvider::resolve`] call to the
+/// [`WorkItemOutcome`] variant [`check_work_item_reference`] reports for it.
+///
+/// [`IssueTrackerError::RequestFailed`] maps to
+/// [`WorkItemOutcome::TrackerUnreachable`]. Both
+/// [`IssueTrackerError::AuthenticationFailed`] and
+/// [`IssueTrackerError::InvalidConfiguration`] map to
+/// [`WorkItemOutcome::AuthenticationFailed`] — per this task's own binding
+/// design note, [`WorkItemOutcome::ConfigurationInvalid`] is reserved
+/// exclusively for [`crate::config::validate_tracker_configuration`]'s
+/// pre-flight check (step a of the `verify_exists = true` path) and is
+/// never produced from a tracker-side response.
+fn tracker_error_to_outcome(error: &IssueTrackerError) -> WorkItemOutcome {
+    match error {
+        IssueTrackerError::RequestFailed(message) => {
+            WorkItemOutcome::TrackerUnreachable(message.clone())
+        }
+        IssueTrackerError::AuthenticationFailed(message)
+        | IssueTrackerError::InvalidConfiguration(message) => {
+            WorkItemOutcome::AuthenticationFailed(message.clone())
+        }
+    }
 }
 
 /// Validates PR size based on file changes and configuration.
