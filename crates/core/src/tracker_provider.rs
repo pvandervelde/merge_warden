@@ -39,12 +39,108 @@
 
 use std::collections::HashMap;
 
+use lazy_static::lazy_static;
+
 use crate::config::MAX_WORK_ITEM_REFERENCES_PER_EVENT;
 use crate::issue_tracking as issue_trackers;
+use issue_trackers::cache::WorkItemResolutionCache;
 use issue_trackers::{
     IssueTrackerError, IssueTrackerProvider, TrackerConfig, TrackerKind, TrackerProfile,
     WorkItemReference, WorkItemResolution,
 };
+
+lazy_static! {
+    /// Process-wide [`WorkItemResolutionCache`] consulted by
+    /// [`crate::checks::check_work_item_reference`] (Task 10), mirroring
+    /// [`crate::config::COMPILED_PATTERN_CACHE`]'s singleton placement
+    /// exactly (ADR-006's precedent, applied to ADR-007): a cache scoped to
+    /// a single `MergeWarden` instance would never actually be reused across
+    /// webhook events for the same PR when a fresh `MergeWarden` is
+    /// constructed per event, which would defeat the cache's whole purpose
+    /// (issue-tracker.md §8 — "in-memory, per-process").
+    ///
+    /// `#[allow(dead_code)]`: not yet called from any production call site —
+    /// wiring this into `check_work_item_reference`'s `verify_exists = true`
+    /// resolve/aggregate loop is Task 10.4/10.5's responsibility (currently
+    /// a `todo!()` stub). Exercised directly by `merge_warden_issue_trackers::cache`'s
+    /// own unit tests in the meantime.
+    #[allow(dead_code)]
+    pub(crate) static ref WORK_ITEM_RESOLUTION_CACHE: WorkItemResolutionCache =
+        WorkItemResolutionCache::new();
+}
+
+/// Derives the [`WorkItemResolutionCache`] key component identifying *which*
+/// tracker connection a resolution applies to, per issue-tracker.md §8's own
+/// requirement: "callers MUST derive `tracker_identity` from the resolved
+/// `TrackerConfig` (profile name plus scoping identifiers) **and the named
+/// profile's own `base_url`** so that an operator's `base_url` edit
+/// invalidates stale entries."
+///
+/// `repo_owner`/`repo_name` are needed ONLY for the two `GitHub`-kind
+/// variants: a bare [`TrackerConfig::GitHub`] carries no owner/repo of its
+/// own (it implicitly means "this PR's own repository" — only the caller
+/// knows which repository that is), so the identity must be derived from the
+/// caller-supplied repository coordinates to avoid two different
+/// repositories' identical-looking references (e.g. both referencing
+/// `"#42"`) colliding in the process-wide cache.
+///
+/// `#[allow(dead_code)]`: see [`WORK_ITEM_RESOLUTION_CACHE`]'s own doc
+/// comment — not yet called until Task 10.4/10.5 wires the resolve/aggregate
+/// loop in for real.
+#[allow(dead_code)]
+pub(crate) fn tracker_identity(
+    tracker: &TrackerConfig,
+    profiles: &HashMap<String, TrackerProfile>,
+    repo_owner: &str,
+    repo_name: &str,
+) -> String {
+    match tracker {
+        TrackerConfig::GitHub => format!("github:{repo_owner}/{repo_name}"),
+        TrackerConfig::GitHubRepository { owner, repo } => format!("github:{owner}/{repo}"),
+        TrackerConfig::AzureDevOps {
+            profile,
+            organization,
+            project,
+        } => {
+            let base_url = profile_base_url(profiles, profile);
+            format!("azure_devops:{profile}:{base_url}:{organization}/{project}")
+        }
+        TrackerConfig::Jira {
+            profile,
+            project_key,
+        } => {
+            let base_url = profile_base_url(profiles, profile);
+            format!("jira:{profile}:{base_url}:{project_key}")
+        }
+        TrackerConfig::GitLab {
+            profile,
+            project_path,
+        } => {
+            let base_url = profile_base_url(profiles, profile);
+            format!("gitlab:{profile}:{base_url}:{project_path}")
+        }
+        TrackerConfig::Linear { profile, team_key } => {
+            // Linear has no `base_url` (single fixed cloud endpoint) — see
+            // `TrackerProfile::Linear`'s own doc comment.
+            format!("linear:{profile}:{team_key}")
+        }
+    }
+}
+
+/// Looks up `profile_name` in `profiles` and renders its `base_url`, or an
+/// empty string when the profile is missing (defensive — an unknown profile
+/// is rejected by `validate_tracker_configuration` long before
+/// `tracker_identity` would ever be called with it in practice) or is a
+/// [`TrackerProfile::Linear`] (which has no `base_url` field at all).
+#[allow(dead_code)]
+fn profile_base_url(profiles: &HashMap<String, TrackerProfile>, profile_name: &str) -> String {
+    match profiles.get(profile_name) {
+        Some(TrackerProfile::AzureDevOps { base_url, .. })
+        | Some(TrackerProfile::Jira { base_url, .. })
+        | Some(TrackerProfile::GitLab { base_url, .. }) => base_url.clone(),
+        Some(TrackerProfile::Linear { .. }) | None => String::new(),
+    }
+}
 
 /// Wrapper solely so `#[derive(Debug)]` on
 /// [`crate::MergeWarden`] keeps compiling. Unlike
@@ -55,17 +151,13 @@ use issue_trackers::{
 /// wrapped value's actual content; it is `pub(crate)` because it is an
 /// internal `MergeWarden` field's type, not part of this crate's public API.
 ///
-/// `#[allow(dead_code)]` on the wrapped field: nothing in non-test
-/// production code reads `.0` yet, because feeding it into
-/// [`resolve_tracker_provider`] from `MergeWarden::process_pull_request` is
-/// `core::checks::check_work_item_reference`'s job (Task 10, not this
-/// module's) — identical, deliberately-deferred shape to
-/// `crate::config::validate_tracker_configuration`'s own
-/// `#[allow(dead_code)]`. The field itself is exercised directly by this
-/// module's own tests (`tracker_provider_tests.rs`).
-pub(crate) struct OpaqueGitHubTrackerProvider(
-    #[allow(dead_code)] pub(crate) Box<dyn IssueTrackerProvider>,
-);
+/// Wired in for real (Task 10.3): `MergeWarden::check_work_item_reference`
+/// reads `.0` on every call and forwards it to
+/// `crate::checks::check_work_item_reference`'s `github_tracker_provider`
+/// parameter, which in turn feeds [`resolve_tracker_provider`]. The field
+/// itself is also exercised directly by this module's own tests
+/// (`tracker_provider_tests.rs`).
+pub(crate) struct OpaqueGitHubTrackerProvider(pub(crate) Box<dyn IssueTrackerProvider>);
 
 impl std::fmt::Debug for OpaqueGitHubTrackerProvider {
     /// Always prints a fixed placeholder — the wrapped provider's actual

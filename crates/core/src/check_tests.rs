@@ -4,16 +4,21 @@
 //! including bypass functionality and edge cases.
 
 use merge_warden_developer_platforms::models::{PullRequest, User};
+use proptest::prelude::*;
 
 use crate::{
     checks::{
         check_pr_title, check_work_item_reference, diagnose_pr_title, extract_any_issue_reference,
         extract_closing_issue_reference, IssueReference, TitleDiagnosis, TitleIssue,
-        TitleValidationResult,
+        TitleValidationResult, WorkItemOutcome,
     },
     config::{
         BypassRule, CurrentPullRequestValidationConfiguration, CONVENTIONAL_COMMIT_REGEX,
         WORK_ITEM_REGEX,
+    },
+    issue_tracking::{
+        IssueTrackerError, IssueTrackerProvider, TrackerConfig, TrackerKind, TrackerProfile,
+        WorkItemReference, WorkItemResolution, WorkItemState,
     },
     validation_result::{BypassInfo, BypassRuleType, ValidationResult},
 };
@@ -560,8 +565,8 @@ fn should_return_invalid_when_title_is_completely_invalid() {
 
 // Tests for check_work_item_reference function
 
-#[test]
-fn should_return_bypassed_when_author_can_bypass_work_item_validation_with_invalid_body() {
+#[tokio::test]
+async fn should_return_bypassed_when_author_can_bypass_work_item_validation_with_invalid_body() {
     let user = create_user(123, "bypass-user");
     let pr = create_pull_request(
         1,
@@ -572,7 +577,7 @@ fn should_return_bypassed_when_author_can_bypass_work_item_validation_with_inval
     let bypass_rule = create_bypass_rule_enabled_for_users(vec!["bypass-user"]);
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(result.was_bypassed());
@@ -581,14 +586,14 @@ fn should_return_bypassed_when_author_can_bypass_work_item_validation_with_inval
     assert_eq!(bypass_info.user, "bypass-user");
 }
 
-#[test]
-fn should_return_bypassed_when_author_can_bypass_work_item_validation_with_no_body() {
+#[tokio::test]
+async fn should_return_bypassed_when_author_can_bypass_work_item_validation_with_no_body() {
     let user = create_user(123, "bypass-user");
     let pr = create_pull_request(1, "feat: add feature", None, Some(user.clone()));
     let bypass_rule = create_bypass_rule_enabled_for_users(vec!["bypass-user"]);
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(result.was_bypassed());
@@ -597,8 +602,8 @@ fn should_return_bypassed_when_author_can_bypass_work_item_validation_with_no_bo
     assert_eq!(bypass_info.user, "bypass-user");
 }
 
-#[test]
-fn should_return_bypassed_when_author_can_bypass_work_item_validation_with_valid_body() {
+#[tokio::test]
+async fn should_return_bypassed_when_author_can_bypass_work_item_validation_with_valid_body() {
     let user = create_user(123, "bypass-user");
     let pr = create_pull_request(
         1,
@@ -609,7 +614,7 @@ fn should_return_bypassed_when_author_can_bypass_work_item_validation_with_valid
     let bypass_rule = create_bypass_rule_enabled_for_users(vec!["bypass-user"]);
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(result.was_bypassed());
@@ -618,8 +623,8 @@ fn should_return_bypassed_when_author_can_bypass_work_item_validation_with_valid
     assert_eq!(bypass_info.user, "bypass-user");
 }
 
-#[test]
-fn should_return_invalid_when_author_cannot_bypass_work_item_validation_with_invalid_body() {
+#[tokio::test]
+async fn should_return_invalid_when_author_cannot_bypass_work_item_validation_with_invalid_body() {
     let user = create_user(123, "regular-user");
     let pr = create_pull_request(
         1,
@@ -630,42 +635,42 @@ fn should_return_invalid_when_author_cannot_bypass_work_item_validation_with_inv
     let bypass_rule = create_bypass_rule_enabled_for_users(vec!["different-user"]);
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_invalid_when_author_is_none_with_work_item_bypass_enabled() {
+#[tokio::test]
+async fn should_return_invalid_when_author_is_none_with_work_item_bypass_enabled() {
     let pr = create_pull_request(1, "feat: add feature", Some("No work item reference"), None);
     let bypass_rule = create_bypass_rule_enabled_for_users(vec!["any-user"]);
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_invalid_when_body_is_none_with_bypass_disabled() {
+#[tokio::test]
+async fn should_return_invalid_when_body_is_none_with_bypass_disabled() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(1, "feat: add feature", None, Some(user));
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_invalid_when_work_item_bypass_is_disabled_with_invalid_body() {
+#[tokio::test]
+async fn should_return_invalid_when_work_item_bypass_is_disabled_with_invalid_body() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -676,29 +681,29 @@ fn should_return_invalid_when_work_item_bypass_is_disabled_with_invalid_body() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_invalid_when_work_item_regex_compilation_fails() {
+#[tokio::test]
+async fn should_return_invalid_when_work_item_regex_compilation_fails() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(1, "feat: add feature", Some("This fixes #123"), Some(user));
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_config_with_invalid_work_item_regex();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_fixes_with_hash_reference() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_fixes_with_hash_reference() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -709,15 +714,15 @@ fn should_return_valid_when_body_contains_fixes_with_hash_reference() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_fixes_with_hash_reference_case_insensitive() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_fixes_with_hash_reference_case_insensitive() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -728,43 +733,43 @@ fn should_return_valid_when_body_contains_fixes_with_hash_reference_case_insensi
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_closes_with_hash_reference() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_closes_with_hash_reference() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(1, "feat: add feature", Some("This closes #456"), Some(user));
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_closes_with_hash_reference_case_insensitive() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_closes_with_hash_reference_case_insensitive() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(1, "feat: add feature", Some("This Closes #456"), Some(user));
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_resolves_with_hash_reference() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_resolves_with_hash_reference() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -775,15 +780,15 @@ fn should_return_valid_when_body_contains_resolves_with_hash_reference() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_references_with_hash_reference() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_references_with_hash_reference() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -794,15 +799,15 @@ fn should_return_valid_when_body_contains_references_with_hash_reference() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_relates_to_with_hash_reference() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_relates_to_with_hash_reference() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -813,15 +818,15 @@ fn should_return_valid_when_body_contains_relates_to_with_hash_reference() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_fixes_with_gh_reference() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_fixes_with_gh_reference() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -832,15 +837,15 @@ fn should_return_valid_when_body_contains_fixes_with_gh_reference() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_fixes_with_full_github_url() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_fixes_with_full_github_url() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -851,15 +856,15 @@ fn should_return_valid_when_body_contains_fixes_with_full_github_url() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_fixes_with_owner_repo_format() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_fixes_with_owner_repo_format() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -870,15 +875,15 @@ fn should_return_valid_when_body_contains_fixes_with_owner_repo_format() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_multiple_work_item_references() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_multiple_work_item_references() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -889,15 +894,15 @@ fn should_return_valid_when_body_contains_multiple_work_item_references() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_work_item_reference_with_extra_whitespace() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_work_item_reference_with_extra_whitespace() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -908,15 +913,15 @@ fn should_return_valid_when_body_contains_work_item_reference_with_extra_whitesp
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_valid_when_body_contains_work_item_reference_with_newlines() {
+#[tokio::test]
+async fn should_return_valid_when_body_contains_work_item_reference_with_newlines() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -927,15 +932,15 @@ fn should_return_valid_when_body_contains_work_item_reference_with_newlines() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_invalid_when_body_has_no_work_item_reference() {
+#[tokio::test]
+async fn should_return_invalid_when_body_has_no_work_item_reference() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -946,15 +951,15 @@ fn should_return_invalid_when_body_has_no_work_item_reference() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_invalid_when_body_has_invalid_keyword() {
+#[tokio::test]
+async fn should_return_invalid_when_body_has_invalid_keyword() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -965,15 +970,15 @@ fn should_return_invalid_when_body_has_invalid_keyword() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_invalid_when_body_has_keyword_without_reference() {
+#[tokio::test]
+async fn should_return_invalid_when_body_has_keyword_without_reference() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(
         1,
@@ -984,49 +989,49 @@ fn should_return_invalid_when_body_has_keyword_without_reference() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_invalid_when_body_has_malformed_reference() {
+#[tokio::test]
+async fn should_return_invalid_when_body_has_malformed_reference() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(1, "feat: add feature", Some("This fixes #abc"), Some(user));
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_invalid_when_body_has_reference_without_keyword() {
+#[tokio::test]
+async fn should_return_invalid_when_body_has_reference_without_keyword() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(1, "feat: add feature", Some("See issue #909"), Some(user));
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
     assert!(result.bypass_info().is_none());
 }
 
-#[test]
-fn should_return_invalid_when_body_is_empty_string() {
+#[tokio::test]
+async fn should_return_invalid_when_body_is_empty_string() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(1, "feat: add feature", Some(""), Some(user));
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
@@ -2080,40 +2085,40 @@ fn should_bypass_before_evaluating_a_broken_title_pattern() {
 // check_work_item_reference — config_error behaviour
 // ---------------------------------------------------------------------------
 
-#[test]
-fn should_return_config_error_when_work_item_pattern_is_oversized() {
+#[tokio::test]
+async fn should_return_config_error_when_work_item_pattern_is_oversized() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(1, "feat: add feature", Some("Fixes #123"), Some(user));
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_config_with_oversized_work_item_pattern();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(
-        result.config_error.is_some(),
+        result.validation.config_error.is_some(),
         "an oversized work_item_reference_pattern must populate config_error"
     );
 }
 
-#[test]
-fn should_return_config_error_when_work_item_pattern_fails_to_compile() {
+#[tokio::test]
+async fn should_return_config_error_when_work_item_pattern_fails_to_compile() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(1, "feat: add feature", Some("Fixes #123"), Some(user));
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_config_with_invalid_work_item_regex();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(
-        result.config_error.is_some(),
+        result.validation.config_error.is_some(),
         "an uncompilable work_item_reference_pattern must populate config_error"
     );
 }
 
-#[test]
-fn should_return_work_item_config_error_even_when_body_has_no_reference_shaped_text() {
+#[tokio::test]
+async fn should_return_work_item_config_error_even_when_body_has_no_reference_shaped_text() {
     // Stub-killing: a lazy implementation might only reach the config-error
     // path when a reference-shaped match is attempted and happens to fail;
     // it must fail closed on the broken pattern regardless of body content.
@@ -2127,21 +2132,24 @@ fn should_return_work_item_config_error_even_when_body_has_no_reference_shaped_t
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_config_with_oversized_work_item_pattern();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
-    assert!(result.config_error.is_some());
+    assert!(result.validation.config_error.is_some());
 }
 
-#[test]
-fn should_return_config_error_message_distinct_from_ordinary_work_item_failure_wording() {
+#[tokio::test]
+async fn should_return_config_error_message_distinct_from_ordinary_work_item_failure_wording() {
     let user = create_user(123, "developer");
     let pr = create_pull_request(1, "feat: add feature", Some("Fixes #123"), Some(user));
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_config_with_oversized_work_item_pattern();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
-    let message = result.config_error.expect("config_error must be populated");
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
+    let message = result
+        .validation
+        .config_error
+        .expect("config_error must be populated");
 
     assert!(!message.is_empty());
     assert!(
@@ -2157,25 +2165,25 @@ fn should_return_config_error_message_distinct_from_ordinary_work_item_failure_w
     );
 }
 
-#[test]
-fn should_bypass_before_evaluating_a_broken_work_item_pattern() {
+#[tokio::test]
+async fn should_bypass_before_evaluating_a_broken_work_item_pattern() {
     let user = create_user(123, "bypass-user");
     let pr = create_pull_request(1, "feat: add feature", Some("no reference"), Some(user));
     let bypass_rule = create_bypass_rule_enabled_for_users(vec!["bypass-user"]);
     let config = create_config_with_oversized_work_item_pattern();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(result.is_valid());
     assert!(result.was_bypassed());
     assert!(
-        result.config_error.is_none(),
+        result.validation.config_error.is_none(),
         "a bypassed check must never populate config_error"
     );
 }
 
-#[test]
-fn should_return_config_error_when_work_item_pattern_broken_and_body_is_none() {
+#[tokio::test]
+async fn should_return_config_error_when_work_item_pattern_broken_and_body_is_none() {
     // The existing None-body path returns ordinary invalid(); a broken
     // pattern must still take priority and report config_error even when
     // there is no body to evaluate against.
@@ -2184,19 +2192,19 @@ fn should_return_config_error_when_work_item_pattern_broken_and_body_is_none() {
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_config_with_oversized_work_item_pattern();
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(
-        result.config_error.is_some(),
+        result.validation.config_error.is_some(),
         "a broken work_item_reference_pattern must report config_error even when \
          pr.body is None, got: {:?}",
         result
     );
 }
 
-#[test]
-fn should_return_ordinary_invalid_not_config_error_when_body_is_none_with_valid_pattern() {
+#[tokio::test]
+async fn should_return_ordinary_invalid_not_config_error_when_body_is_none_with_valid_pattern() {
     // QA audit (ADR-006, item 4): a None body with a VALID
     // work_item_reference_pattern must still take the pre-existing
     // ValidationResult::invalid() path, not ValidationResult::config_error().
@@ -2212,12 +2220,12 @@ fn should_return_ordinary_invalid_not_config_error_when_body_is_none_with_valid_
     let bypass_rule = create_bypass_rule_disabled();
     let config = create_default_config(); // uses the valid WORK_ITEM_REGEX default
 
-    let result = check_work_item_reference(&pr, &bypass_rule, &config);
+    let result = check_work_item_reference(&pr, &bypass_rule, &config, "owner", "repo", None).await;
 
     assert!(!result.is_valid());
     assert!(!result.was_bypassed());
     assert!(
-        result.config_error.is_none(),
+        result.validation.config_error.is_none(),
         "a None body with a VALID work_item_reference_pattern must report ordinary \
          invalid(), not config_error; got: {:?}",
         result
@@ -2327,4 +2335,1320 @@ fn should_populate_and_read_the_shared_compiled_pattern_cache_via_check_pr_title
         "two direct lookups of the now-cached marker pattern must return the \
          SAME Arc<Regex> allocation"
     );
+}
+
+// ============================================================================
+// Task 10 — `verify_exists = true`: tracker resolution, multi-reference
+// extraction/aggregation, and the fail-closed-before-any-network-call
+// ordering (ADR-007, `docs/spec/interfaces/issue-tracker.md` §9/§10).
+//
+// # Aggregation semantics (Task 10 design decision, documented on
+//   `check_work_item_reference`'s own doc comment)
+//
+// The check PASSES when AT LEAST ONE resolved reference is
+// `Found { state: Open }`. Otherwise it FAILS, and the reported
+// `WorkItemOutcome` reflects the FIRST non-`Open` outcome encountered, in
+// extraction order — never the "worst" or "best" outcome among several.
+//
+// # Why most of these tests panic until Task 10.4/10.5 is implemented
+//
+// `check_work_item_reference`'s `verify_exists = true` branch currently
+// `todo!()`s once at least one reference has been extracted and the
+// pre-flight `validate_tracker_configuration` check has passed — this is
+// the RED phase. Tests exercising the pre-flight short-circuit (bypass,
+// `config_error`, `verify_exists = false`, unknown-profile/kind-mismatch/
+// pattern-misalignment, and empty-extraction) exercise ONLY pre-existing or
+// already-real logic and pass today; every other test below is written
+// against the documented contract and is expected to panic until the
+// resolve/aggregate loop is implemented.
+// ============================================================================
+
+use crate::config::MAX_WORK_ITEM_REFERENCES_PER_EVENT;
+use std::collections::HashMap as TrackerProfileMap;
+use std::sync::Mutex as CallLog;
+
+/// Canned [`IssueTrackerProvider::resolve`] outcome for one
+/// [`ScriptedTrackerProvider`] key. A separate, `Clone`-able enum (rather
+/// than storing `Result<WorkItemResolution, IssueTrackerError>` directly) —
+/// `IssueTrackerError` does not derive `Clone`.
+#[derive(Clone)]
+enum ScriptedOutcome {
+    Open,
+    Closed,
+    NotFound,
+    RequestFailed(String),
+    AuthenticationFailed(String),
+    InvalidConfiguration(String),
+}
+
+impl ScriptedOutcome {
+    fn into_result(self) -> Result<WorkItemResolution, IssueTrackerError> {
+        match self {
+            ScriptedOutcome::Open => Ok(WorkItemResolution::Found {
+                state: WorkItemState::Open,
+            }),
+            ScriptedOutcome::Closed => Ok(WorkItemResolution::Found {
+                state: WorkItemState::Closed,
+            }),
+            ScriptedOutcome::NotFound => Ok(WorkItemResolution::NotFound),
+            ScriptedOutcome::RequestFailed(m) => Err(IssueTrackerError::RequestFailed(m)),
+            ScriptedOutcome::AuthenticationFailed(m) => {
+                Err(IssueTrackerError::AuthenticationFailed(m))
+            }
+            ScriptedOutcome::InvalidConfiguration(m) => {
+                Err(IssueTrackerError::InvalidConfiguration(m))
+            }
+        }
+    }
+}
+
+/// A configurable, call-counting [`IssueTrackerProvider`] test double, local
+/// to this file (same deliberate non-sharing precedent as
+/// `tracker_provider_tests.rs`'s own `CountingProvider`).
+///
+/// A key with no scripted outcome (via [`Self::with_outcome`]) defaults to
+/// `Ok(WorkItemResolution::NotFound)`. Every call is recorded, in order, so
+/// tests can assert exact call counts (per-key or total) without inspecting
+/// any cache's internal state directly.
+struct ScriptedTrackerProvider {
+    kind: TrackerKind,
+    outcomes: TrackerProfileMap<String, ScriptedOutcome>,
+    calls: CallLog<Vec<String>>,
+}
+
+impl ScriptedTrackerProvider {
+    fn new(kind: TrackerKind) -> Self {
+        Self {
+            kind,
+            outcomes: TrackerProfileMap::new(),
+            calls: CallLog::new(Vec::new()),
+        }
+    }
+
+    fn with_outcome(mut self, key: &str, outcome: ScriptedOutcome) -> Self {
+        self.outcomes.insert(key.to_string(), outcome);
+        self
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+
+    fn call_count_for(&self, key: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.as_str() == key)
+            .count()
+    }
+}
+
+#[async_trait::async_trait]
+impl IssueTrackerProvider for ScriptedTrackerProvider {
+    async fn resolve(
+        &self,
+        reference: &WorkItemReference,
+    ) -> Result<WorkItemResolution, IssueTrackerError> {
+        self.calls.lock().unwrap().push(reference.key.clone());
+        self.outcomes
+            .get(&reference.key)
+            .cloned()
+            .unwrap_or(ScriptedOutcome::NotFound)
+            .into_result()
+    }
+
+    fn kind(&self) -> TrackerKind {
+        self.kind
+    }
+}
+
+/// Builds a `verify_exists = true` config on top of [`create_default_config`],
+/// overriding only the tracker selection, pattern, and tracker-profiles map.
+fn verify_exists_config(
+    tracker: TrackerConfig,
+    pattern: &str,
+    tracker_profiles: TrackerProfileMap<String, TrackerProfile>,
+) -> CurrentPullRequestValidationConfiguration {
+    let mut config = create_default_config();
+    config.verify_exists = true;
+    config.tracker = tracker;
+    config.work_item_reference_pattern = pattern.to_string();
+    config.tracker_profiles = tracker_profiles;
+    config
+}
+
+fn no_tracker_profiles() -> TrackerProfileMap<String, TrackerProfile> {
+    TrackerProfileMap::new()
+}
+
+/// A valid, well-formed Jira `TrackerProfile` + matching `TrackerConfig`,
+/// keyed under `profile_name`, with a non-default pattern (so the
+/// tracker/pattern alignment check in `validate_tracker_configuration`
+/// passes).
+fn valid_jira_tracker(profile_name: &str, project_key: &str) -> TrackerConfig {
+    TrackerConfig::Jira {
+        profile: profile_name.to_string(),
+        project_key: project_key.to_string(),
+    }
+}
+
+fn valid_jira_profile() -> TrackerProfile {
+    TrackerProfile::Jira {
+        base_url: "https://task10-test.atlassian.net".to_string(),
+        auth_token_env: "JIRA_TOKEN".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 (specification) — verify_exists = false is an absolute no-op
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn verify_exists_false_never_calls_resolve_even_with_a_provider_injected() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #123"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let mut config = create_default_config();
+    config.verify_exists = false; // the default, asserted explicitly
+    config.tracker = TrackerConfig::GitHub;
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
+        "#123",
+        ScriptedOutcome::NotFound, // would FAIL the check if ever consulted
+    );
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-noop-owner",
+        "task10-noop-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(
+        result.is_valid(),
+        "verify_exists=false must use the pre-existing syntactic-only match, \
+         never the injected provider's scripted NotFound outcome"
+    );
+    assert_eq!(
+        provider.call_count(),
+        0,
+        "verify_exists=false must NEVER call resolve(), even when a provider is injected"
+    );
+    assert_eq!(result.outcome, None);
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 (specification) — verify_exists = true, single-reference outcomes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn verify_exists_true_open_reference_passes() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #1001"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#1001", ScriptedOutcome::Open);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-open-owner",
+        "task10-open-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(result.is_valid(), "an Open resolution must pass the check");
+    assert_eq!(
+        result.outcome, None,
+        "a passing result never carries an outcome"
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_closed_reference_fails_with_closed_outcome() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #1002"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#1002", ScriptedOutcome::Closed);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-closed-owner",
+        "task10-closed-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert_eq!(result.outcome, Some(WorkItemOutcome::Closed));
+}
+
+#[tokio::test]
+async fn verify_exists_true_not_found_reference_fails_with_not_found_outcome() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #1003"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#1003", ScriptedOutcome::NotFound);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-notfound-owner",
+        "task10-notfound-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert_eq!(result.outcome, Some(WorkItemOutcome::NotFound));
+}
+
+#[tokio::test]
+async fn verify_exists_true_request_failed_error_fails_with_tracker_unreachable_outcome() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #1004"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
+        "#1004",
+        ScriptedOutcome::RequestFailed("connection timed out".to_string()),
+    );
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-unreachable-owner",
+        "task10-unreachable-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert_eq!(
+        result.outcome,
+        Some(WorkItemOutcome::TrackerUnreachable(
+            "connection timed out".to_string()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_authentication_failed_error_fails_with_authentication_failed_outcome() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #1005"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
+        "#1005",
+        ScriptedOutcome::AuthenticationFailed("token expired".to_string()),
+    );
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-authfail-owner",
+        "task10-authfail-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert_eq!(
+        result.outcome,
+        Some(WorkItemOutcome::AuthenticationFailed(
+            "token expired".to_string()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_missing_github_default_provider_maps_to_authentication_failed_outcome()
+{
+    // `resolve_tracker_provider`'s own `InvalidConfiguration` (no GitHub
+    // default injected for a GitHub-kind tracker) must map to
+    // `WorkItemOutcome::AuthenticationFailed`, per this task's own binding
+    // enum sketch ("Err(AuthenticationFailed) or Err(InvalidConfiguration)").
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #1006"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-nodefault-owner",
+        "task10-nodefault-repo",
+        None, // no GitHub default provider injected
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert!(matches!(
+        result.outcome,
+        Some(WorkItemOutcome::AuthenticationFailed(_))
+    ));
+}
+
+#[tokio::test]
+async fn verify_exists_true_resolve_invalid_configuration_error_maps_to_authentication_failed_outcome(
+) {
+    // Distinct from `resolve_tracker_provider`'s OWN `InvalidConfiguration`
+    // (no GitHub default injected) -- this is the provider's `resolve()`
+    // call itself returning `IssueTrackerError::InvalidConfiguration`
+    // (e.g. a credential/scope problem surfaced by the tracker as a
+    // configuration error rather than an authentication error). Per this
+    // task's own binding enum sketch, both map to
+    // `WorkItemOutcome::AuthenticationFailed`.
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #1008"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
+        "#1008",
+        ScriptedOutcome::InvalidConfiguration("scope insufficient".to_string()),
+    );
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-resolveinvalidconfig-owner",
+        "task10-resolveinvalidconfig-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert_eq!(
+        result.outcome,
+        Some(WorkItemOutcome::AuthenticationFailed(
+            "scope insufficient".to_string()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_tracker_omitted_uses_github_this_repo() {
+    // `TrackerConfig::default()` == `TrackerConfig::GitHub` — "tracker
+    // omitted" and "tracker explicitly set to github" must behave
+    // identically.
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #1007"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::default(),
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#1007", ScriptedOutcome::Open);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-omitted-owner",
+        "task10-omitted-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(result.is_valid());
+    assert_eq!(
+        provider.call_count(),
+        1,
+        "an omitted tracker must still consult the injected GitHub default"
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_non_github_kind_dispatches_to_non_github_adapter_github_never_touched()
+{
+    // This validates the exact dispatch decision `check_work_item_reference`
+    // depends on (`crate::tracker_provider::resolve_tracker_provider`)
+    // directly, rather than driving a real non-GitHub adapter's HTTP call
+    // through the full async check — full HTTP-level resolution behaviour
+    // for each non-GitHub adapter is covered by that adapter's own
+    // wiremock-based test suite (e.g. `jira_tests.rs`), and the
+    // cache/factory dispatch plumbing itself is already covered by
+    // `tracker_provider_tests.rs` (Task 8). What is new here is simply
+    // proving the GitHub-default counting provider is never consulted when
+    // a non-GitHub kind is selected.
+    let mut profiles = no_tracker_profiles();
+    profiles.insert("default-jira".to_string(), valid_jira_profile());
+    let tracker = valid_jira_tracker("default-jira", "PROJ");
+    let github_default = ScriptedTrackerProvider::new(TrackerKind::GitHub);
+
+    let resolved = crate::tracker_provider::resolve_tracker_provider(
+        &tracker,
+        &profiles,
+        Some(&github_default as &dyn IssueTrackerProvider),
+    )
+    .expect("a valid, matching Jira profile must resolve successfully");
+
+    assert!(matches!(
+        resolved,
+        crate::tracker_provider::ResolvedTrackerProvider::NonGitHub(_)
+    ));
+    assert_eq!(
+        github_default.call_count(),
+        0,
+        "selecting a non-GitHub kind must never consult the GitHub default provider"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1/2 — fail-closed BEFORE any resolution attempt
+// (issue-tracker.md §9.2: "unknown-profile / kind-mismatch /
+// pattern-misalignment configs never reach a partially-resolved tracker call")
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn verify_exists_true_unknown_profile_fails_closed_before_any_resolution() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #2001"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    // "missing-profile" is never defined in tracker_profiles.
+    let tracker = valid_jira_tracker("missing-profile", "PROJ");
+    let config = verify_exists_config(tracker, r"(?i)PROJ-\d+", no_tracker_profiles());
+    let github_default = ScriptedTrackerProvider::new(TrackerKind::GitHub);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-unknownprofile-owner",
+        "task10-unknownprofile-repo",
+        Some(&github_default),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert!(matches!(
+        result.outcome,
+        Some(WorkItemOutcome::ConfigurationInvalid(_))
+    ));
+    assert_eq!(github_default.call_count(), 0);
+}
+
+#[tokio::test]
+async fn verify_exists_true_profile_kind_mismatch_fails_closed_before_any_resolution() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #2002"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let mut profiles = no_tracker_profiles();
+    // "wrong-kind" exists, but is an AzureDevOps profile, not Jira.
+    profiles.insert(
+        "wrong-kind".to_string(),
+        TrackerProfile::AzureDevOps {
+            base_url: "https://dev.azure.com/task10-test".to_string(),
+            auth_token_env: "ADO_TOKEN".to_string(),
+        },
+    );
+    let tracker = valid_jira_tracker("wrong-kind", "PROJ");
+    let config = verify_exists_config(tracker, r"(?i)PROJ-\d+", profiles);
+    let github_default = ScriptedTrackerProvider::new(TrackerKind::GitHub);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-kindmismatch-owner",
+        "task10-kindmismatch-repo",
+        Some(&github_default),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert!(matches!(
+        result.outcome,
+        Some(WorkItemOutcome::ConfigurationInvalid(_))
+    ));
+    assert_eq!(github_default.call_count(), 0);
+}
+
+#[tokio::test]
+async fn verify_exists_true_pattern_misalignment_fails_closed_before_any_resolution() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #2003"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let mut profiles = no_tracker_profiles();
+    profiles.insert("default-jira".to_string(), valid_jira_profile());
+    let tracker = valid_jira_tracker("default-jira", "PROJ");
+    // Pattern left at the GitHub-shaped built-in default -- misaligned with
+    // a Jira tracker selection.
+    let config = verify_exists_config(tracker, WORK_ITEM_REGEX, profiles);
+    let github_default = ScriptedTrackerProvider::new(TrackerKind::GitHub);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-patternmisalign-owner",
+        "task10-patternmisalign-repo",
+        Some(&github_default),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert!(matches!(
+        result.outcome,
+        Some(WorkItemOutcome::ConfigurationInvalid(_))
+    ));
+    assert_eq!(github_default.call_count(), 0);
+}
+
+#[tokio::test]
+async fn verify_exists_true_bypass_short_circuits_before_any_tracker_resolution() {
+    let user = create_user(123, "bypass-user");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #2004"), Some(user));
+    let bypass_rule = create_bypass_rule_enabled_for_users(vec!["bypass-user"]);
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
+        "#2004",
+        ScriptedOutcome::NotFound, // would fail if ever consulted
+    );
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-bypass-owner",
+        "task10-bypass-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(result.is_valid());
+    assert!(result.was_bypassed());
+    assert_eq!(result.outcome, None);
+    assert_eq!(
+        provider.call_count(),
+        0,
+        "a bypass must short-circuit before ever consulting the tracker provider"
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_config_error_pattern_short_circuits_before_any_tracker_resolution() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #2005"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        r"[invalid regex(",
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#2005", ScriptedOutcome::Open);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-configerror-owner",
+        "task10-configerror-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert!(result.validation.config_error.is_some());
+    assert_eq!(
+        result.outcome, None,
+        "a config_error outcome must never also carry a WorkItemOutcome"
+    );
+    assert_eq!(
+        provider.call_count(),
+        0,
+        "an uncompilable pattern must short-circuit before ever consulting the tracker provider"
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_empty_extraction_falls_back_to_missing_reference_outcome_none() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(
+        1,
+        "feat: add feature",
+        Some("no reference-shaped text here at all"),
+        Some(user),
+    );
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-emptyextract-owner",
+        "task10-emptyextract-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert_eq!(
+        result.outcome, None,
+        "no reference-shaped text at all must keep the pre-existing \
+         missing-reference outcome (None), never a structured WorkItemOutcome"
+    );
+    assert_eq!(
+        provider.call_count(),
+        0,
+        "with nothing extracted there is nothing to resolve"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 (adversarial) — aggregation semantics
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn verify_exists_true_any_open_reference_passes_regardless_of_position() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(
+        1,
+        "feat: add feature",
+        Some("Fixes #3001 and relates to #3002 and closes #3003"),
+        Some(user),
+    );
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#3001", ScriptedOutcome::NotFound)
+        .with_outcome("#3002", ScriptedOutcome::Open)
+        .with_outcome("#3003", ScriptedOutcome::Closed);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-anyopen-owner",
+        "task10-anyopen-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(
+        result.is_valid(),
+        "at least one Found{{Open}} among several references must pass the check"
+    );
+    assert_eq!(
+        result.outcome, None,
+        "a passing aggregate result never carries an outcome, regardless of \
+         other non-Open references present"
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_failure_outcome_reflects_first_non_open_in_extraction_order_not_worst()
+{
+    // First reference resolves to NotFound, second to Closed. The
+    // documented rule is "first encountered", not "worst" (which could
+    // plausibly be interpreted as Closed being "better" than NotFound, or
+    // vice versa) -- this test fails against either alternative
+    // interpretation.
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(
+        1,
+        "feat: add feature",
+        Some("Fixes #3004 and also closes #3005"),
+        Some(user),
+    );
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#3004", ScriptedOutcome::NotFound)
+        .with_outcome("#3005", ScriptedOutcome::Closed);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-firstorder-a-owner",
+        "task10-firstorder-a-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert_eq!(
+        result.outcome,
+        Some(WorkItemOutcome::NotFound),
+        "the FIRST-encountered non-Open outcome (#3004 -> NotFound) must be \
+         reported, not #3005's Closed"
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_failure_outcome_reflects_first_non_open_in_extraction_order_reversed() {
+    // Same as the previous test with the two outcomes swapped, to prove the
+    // rule really is positional (extraction order) and not an accidental
+    // enum-variant-ordering artifact.
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(
+        1,
+        "feat: add feature",
+        Some("Fixes #3006 and also closes #3007"),
+        Some(user),
+    );
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#3006", ScriptedOutcome::Closed)
+        .with_outcome("#3007", ScriptedOutcome::NotFound);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-firstorder-b-owner",
+        "task10-firstorder-b-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert_eq!(
+        result.outcome,
+        Some(WorkItemOutcome::Closed),
+        "the FIRST-encountered non-Open outcome (#3006 -> Closed) must be \
+         reported, not #3007's NotFound"
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_all_not_found_fails_with_not_found_outcome() {
+    // Stub-killing: a hardcoded `WorkItemOutcome::Closed` return would pass
+    // the earlier Closed-specific test but fail this one, and vice versa --
+    // only a real aggregation reports NotFound here.
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(
+        1,
+        "feat: add feature",
+        Some("Fixes #3008 and relates to #3009"),
+        Some(user),
+    );
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#3008", ScriptedOutcome::NotFound)
+        .with_outcome("#3009", ScriptedOutcome::NotFound);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-allnotfound-owner",
+        "task10-allnotfound-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(!result.is_valid());
+    assert_eq!(result.outcome, Some(WorkItemOutcome::NotFound));
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 (adversarial) — extraction: dedup and key derivation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn verify_exists_true_duplicate_reference_in_body_is_resolved_only_once() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(
+        1,
+        "feat: add feature",
+        Some("Fixes #4001. Also, this really fixes #4001 again."),
+        Some(user),
+    );
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#4001", ScriptedOutcome::Open);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-dedup-owner",
+        "task10-dedup-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(result.is_valid());
+    assert_eq!(
+        provider.call_count_for("#4001"),
+        1,
+        "an identical reference key appearing twice in the body must be \
+         resolved exactly once, not once per textual occurrence"
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_custom_group_less_pattern_uses_whole_match_as_key() {
+    // Key-derivation Tier-1 test: `WORK_ITEM_REGEX`'s group(2) isolates the
+    // reference identifier, but a custom operator pattern with NO capture
+    // groups at all must fall back to the whole match (group 0).
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(
+        1,
+        "feat: add feature",
+        Some("See PROJ-42 for details"),
+        Some(user),
+    );
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        r"(?i)PROJ-\d+",
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("PROJ-42", ScriptedOutcome::Open);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-grouplesskey-owner",
+        "task10-grouplesskey-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(result.is_valid());
+    assert_eq!(
+        provider.call_count_for("PROJ-42"),
+        1,
+        "a group-less custom pattern must use the whole match as the reference key"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 (boundary) — the per-event reference-count cap
+// (MAX_WORK_ITEM_REFERENCES_PER_EVENT == 20)
+// ---------------------------------------------------------------------------
+
+/// Builds a PR body containing `n` distinct `"fixes #5100{i}"`-shaped
+/// references, none of which are ever scripted as `Open` -- every test
+/// using this body expects the check to FAIL, so the cap boundary can be
+/// read directly off `provider.call_count()`.
+fn body_with_n_distinct_references(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("fixes #51{i:03}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[tokio::test]
+async fn verify_exists_true_cap_boundary_n_minus_1_resolves_every_reference() {
+    let user = create_user(123, "developer");
+    let body = body_with_n_distinct_references(MAX_WORK_ITEM_REFERENCES_PER_EVENT - 1);
+    let pr = create_pull_request(1, "feat: add feature", Some(&body), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub);
+
+    let _ = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-cap-nminus1-owner",
+        "task10-cap-nminus1-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert_eq!(
+        provider.call_count(),
+        MAX_WORK_ITEM_REFERENCES_PER_EVENT - 1
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_cap_boundary_n_resolves_every_reference() {
+    let user = create_user(123, "developer");
+    let body = body_with_n_distinct_references(MAX_WORK_ITEM_REFERENCES_PER_EVENT);
+    let pr = create_pull_request(1, "feat: add feature", Some(&body), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub);
+
+    let _ = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-cap-n-owner",
+        "task10-cap-n-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert_eq!(provider.call_count(), MAX_WORK_ITEM_REFERENCES_PER_EVENT);
+}
+
+#[tokio::test]
+async fn verify_exists_true_cap_boundary_n_plus_1_never_resolves_beyond_the_cap() {
+    let user = create_user(123, "developer");
+    let body = body_with_n_distinct_references(MAX_WORK_ITEM_REFERENCES_PER_EVENT + 1);
+    let pr = create_pull_request(1, "feat: add feature", Some(&body), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-cap-nplus1-owner",
+        "task10-cap-nplus1-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert_eq!(
+        provider.call_count(),
+        MAX_WORK_ITEM_REFERENCES_PER_EVENT,
+        "the 21st reference-shaped string must never reach the tracker provider"
+    );
+    assert!(!result.is_valid());
+    assert_eq!(
+        result.outcome,
+        Some(WorkItemOutcome::NotFound),
+        "every resolved reference (capped or not) defaults to NotFound here, \
+         so the aggregate outcome must be NotFound"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 (adversarial) — the process-wide resolution cache
+// (issue-tracker.md §8: fixed-TTL, in-memory, per-process)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn verify_exists_true_cache_hit_within_ttl_calls_resolve_at_most_once_across_two_events() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #6001"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#6001", ScriptedOutcome::Open);
+
+    // First simulated webhook event.
+    let first = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-cachehit-owner",
+        "task10-cachehit-repo",
+        Some(&provider),
+    )
+    .await;
+    // Second simulated webhook event for the SAME PR/reference.
+    let second = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-cachehit-owner",
+        "task10-cachehit-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(first.is_valid());
+    assert!(second.is_valid());
+    assert_eq!(
+        provider.call_count(),
+        1,
+        "a cache hit within the TTL must mean resolve() is called at most \
+         once across both simulated webhook events"
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_cached_err_is_never_reused() {
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #6002"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
+        "#6002",
+        ScriptedOutcome::RequestFailed("transient 503".to_string()),
+    );
+
+    let first = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-cachederr-owner",
+        "task10-cachederr-repo",
+        Some(&provider),
+    )
+    .await;
+    let second = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-cachederr-owner",
+        "task10-cachederr-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(!first.is_valid());
+    assert!(!second.is_valid());
+    assert_eq!(
+        provider.call_count(),
+        2,
+        "a transient Err must never be cached -- every subsequent event must \
+         retry the resolution"
+    );
+}
+
+#[tokio::test]
+async fn verify_exists_true_different_repositories_do_not_collide_in_the_shared_cache() {
+    // Same reference KEY, two DIFFERENT repositories: the cache's identity
+    // must be repo-scoped for a bare `TrackerConfig::GitHub` selection, or a
+    // reference in one repository would silently reuse another
+    // repository's cached resolution.
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("Fixes #6003"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
+        .with_outcome("#6003", ScriptedOutcome::Open);
+
+    let _ = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-repoA-owner",
+        "task10-repoA-repo",
+        Some(&provider),
+    )
+    .await;
+    let _ = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task10-repoB-owner",
+        "task10-repoB-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert_eq!(
+        provider.call_count(),
+        2,
+        "identical reference keys in two different repositories must each \
+         trigger their own resolve() call, never share a cache entry"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tier 3 (property-based)
+// ---------------------------------------------------------------------------
+
+proptest! {
+    /// For any sequence of up to 6 per-reference outcomes drawn from
+    /// {Open, Closed, NotFound}, the aggregate pass/fail and reported
+    /// `WorkItemOutcome` always equal "pass iff at least one Open; else the
+    /// first non-Open outcome in extraction order" -- never panics, and
+    /// never reports a "worse"/"better" outcome than the first-encountered
+    /// one.
+    #[test]
+    fn prop_aggregation_matches_first_non_open_rule(
+        outcomes in proptest::collection::vec(0u8..3, 1..=6)
+    ) {
+        // `prop_assert_eq!`'s `return Err(..)` targets the nearest enclosing
+        // function/closure -- an `async { .. }` block counts as one, so the
+        // actual assertions are made OUTSIDE the block (in this plain sync
+        // fn body, which is the scope proptest's macro expects) against
+        // plain data computed inside it.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (expect_pass, expected_outcome, actual_valid, actual_outcome) = rt.block_on(async {
+            let keys: Vec<String> = (0..outcomes.len())
+                .map(|i| format!("#70{i:02}"))
+                .collect();
+            let body = keys
+                .iter()
+                .map(|k| format!("fixes {k}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            let mut provider = ScriptedTrackerProvider::new(TrackerKind::GitHub);
+            let mut expect_pass = false;
+            let mut expected_outcome: Option<WorkItemOutcome> = None;
+            for (key, code) in keys.iter().zip(outcomes.iter()) {
+                let (scripted, mapped) = match code {
+                    0 => (ScriptedOutcome::Open, None),
+                    1 => (ScriptedOutcome::Closed, Some(WorkItemOutcome::Closed)),
+                    _ => (ScriptedOutcome::NotFound, Some(WorkItemOutcome::NotFound)),
+                };
+                provider = provider.with_outcome(key, scripted);
+                if *code == 0 {
+                    expect_pass = true;
+                }
+                if !expect_pass && expected_outcome.is_none() {
+                    expected_outcome = mapped;
+                }
+            }
+            // Once ANY Open is present, the aggregate passes and carries no
+            // outcome, regardless of position.
+            if expect_pass {
+                expected_outcome = None;
+            }
+
+            let user = create_user(1, "developer");
+            let pr = create_pull_request(1, "feat: x", Some(&body), Some(user));
+            let bypass_rule = create_bypass_rule_disabled();
+            let config =
+                verify_exists_config(TrackerConfig::GitHub, WORK_ITEM_REGEX, no_tracker_profiles());
+
+            let result = check_work_item_reference(
+                &pr,
+                &bypass_rule,
+                &config,
+                "task10-prop-owner",
+                "task10-prop-repo",
+                Some(&provider),
+            )
+            .await;
+
+            (expect_pass, expected_outcome, result.is_valid(), result.outcome)
+        });
+
+        prop_assert_eq!(actual_valid, expect_pass);
+        prop_assert_eq!(actual_outcome, expected_outcome);
+    }
+
+    /// For any `n` in `0..=25`, exactly `min(n, MAX_WORK_ITEM_REFERENCES_PER_EVENT)`
+    /// distinct references are ever submitted to the tracker provider, and
+    /// the check never panics regardless of `n`.
+    #[test]
+    fn prop_cap_boundary_holds_through_full_pipeline(n in 0usize..=25) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let calls = rt.block_on(async {
+            let body = body_with_n_distinct_references(n);
+            let user = create_user(1, "developer");
+            let pr = create_pull_request(1, "feat: x", Some(&body), Some(user));
+            let bypass_rule = create_bypass_rule_disabled();
+            let config =
+                verify_exists_config(TrackerConfig::GitHub, WORK_ITEM_REGEX, no_tracker_profiles());
+            let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub);
+
+            let _ = check_work_item_reference(
+                &pr,
+                &bypass_rule,
+                &config,
+                "task10-propcap-owner",
+                "task10-propcap-repo",
+                Some(&provider),
+            )
+            .await;
+
+            provider.call_count()
+        });
+
+        prop_assert_eq!(calls, n.min(MAX_WORK_ITEM_REFERENCES_PER_EVENT));
+    }
 }

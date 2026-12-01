@@ -1,5 +1,5 @@
 use crate::{
-    checks::TitleValidationResult,
+    checks::{TitleValidationResult, WorkItemOutcome, WorkItemValidationResult},
     config::{
         sanitize_config_error_detail, BrokenRepoConfigBehaviour, BrokenRepoConfigNotice,
         BypassRule, BypassRules, ChangeTypeLabelConfig, ConventionalCommitMappings,
@@ -1457,7 +1457,10 @@ async fn test_handle_work_item_validation_missing_to_present() {
     };
 
     // Handle work item validation with valid work item reference
-    let validation_result = ValidationResult::valid();
+    let validation_result = WorkItemValidationResult {
+        validation: ValidationResult::valid(),
+        outcome: None,
+    };
     warden
         .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
         .await;
@@ -6546,5 +6549,404 @@ async fn test_process_pull_request_both_patterns_broken_both_checks_fail_indepen
             .iter()
             .any(|c| c.body.contains(WORK_ITEM_COMMENT_MARKER)),
         "a distinct work-item config-error comment must still be posted"
+    );
+}
+
+// ============================================================================
+// Task 10 — `verify_exists = true`: integration-level tests driving
+// `MergeWarden`/`process_pull_request` (ADR-007, issue-tracker.md §9/§10).
+//
+// `check_tests.rs` already exercises `checks::check_work_item_reference`
+// itself exhaustively (bypass/config_error/fail-closed ordering, extraction,
+// the per-event cap, the resolution cache, and the full aggregation-rule
+// matrix). This section covers what is specific to the `MergeWarden`
+// integration layer:
+// - the five new `communicate_pr_work_item_validity_status` message bodies,
+//   and their pairwise textual distinctness from each other AND the two
+//   pre-existing bodies;
+// - the pre-existing side-effect reconciliation (label/comment) extending
+//   correctly to the new outcome path;
+// - Task 10.6's own mandated reachability test: driving a full,
+//   PR-shaped event through `process_pull_request` with `verify_exists =
+//   true` and observing the configured tracker provider actually being
+//   called.
+// ============================================================================
+
+/// Canned [`IssueTrackerProvider::resolve`] outcome for
+/// [`EndToEndTrackerProvider`]. A separate, local copy of the same shape
+/// used in `check_tests.rs`'s `ScriptedTrackerProvider` -- deliberately not
+/// shared across files (same precedent as `tracker_provider_tests.rs`'s own
+/// `CountingProvider`).
+#[derive(Clone)]
+enum E2eScriptedOutcome {
+    Open,
+    Closed,
+}
+
+impl E2eScriptedOutcome {
+    fn into_result(
+        self,
+    ) -> Result<crate::issue_tracking::WorkItemResolution, crate::issue_tracking::IssueTrackerError>
+    {
+        use crate::issue_tracking::{WorkItemResolution, WorkItemState};
+        match self {
+            E2eScriptedOutcome::Open => Ok(WorkItemResolution::Found {
+                state: WorkItemState::Open,
+            }),
+            E2eScriptedOutcome::Closed => Ok(WorkItemResolution::Found {
+                state: WorkItemState::Closed,
+            }),
+        }
+    }
+}
+
+/// A minimal, call-recording [`IssueTrackerProvider`][crate::issue_tracking::IssueTrackerProvider]
+/// test double used ONLY for Task 10.6's end-to-end reachability test:
+/// `MergeWarden::with_github_tracker_provider` takes ownership (`Box<dyn
+/// IssueTrackerProvider>`), so [`Self::calls_handle`] must be called BEFORE
+/// boxing, to retain an externally-observable handle on the call log.
+struct EndToEndTrackerProvider {
+    outcome: E2eScriptedOutcome,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl EndToEndTrackerProvider {
+    fn new(outcome: E2eScriptedOutcome) -> Self {
+        Self {
+            outcome,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Clones the shared call-log handle. Must be called before this
+    /// provider is boxed and handed to `with_github_tracker_provider`.
+    fn calls_handle(&self) -> Arc<Mutex<Vec<String>>> {
+        self.calls.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::issue_tracking::IssueTrackerProvider for EndToEndTrackerProvider {
+    async fn resolve(
+        &self,
+        reference: &crate::issue_tracking::WorkItemReference,
+    ) -> Result<crate::issue_tracking::WorkItemResolution, crate::issue_tracking::IssueTrackerError>
+    {
+        self.calls.lock().unwrap().push(reference.key.clone());
+        self.outcome.clone().into_result()
+    }
+
+    fn kind(&self) -> crate::issue_tracking::TrackerKind {
+        crate::issue_tracking::TrackerKind::GitHub
+    }
+}
+
+fn verify_exists_e2e_config() -> CurrentPullRequestValidationConfiguration {
+    CurrentPullRequestValidationConfiguration {
+        verify_exists: true,
+        tracker: crate::issue_tracking::TrackerConfig::GitHub,
+        ..Default::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 10.6 — end-to-end reachability through `process_pull_request`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_true_reaches_injected_tracker_provider() {
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("Fixes #9001".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::Open);
+    let tracker_calls = fake_tracker.calls_handle();
+
+    let warden = MergeWarden::with_config(provider, verify_exists_e2e_config())
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tracker_calls.lock().unwrap().as_slice(),
+        ["#9001".to_string()].as_slice(),
+        "a full PR-shaped event with verify_exists=true must reach the \
+         configured tracker provider's resolve() exactly once, with the \
+         extracted reference key"
+    );
+    assert!(
+        result.work_item_referenced,
+        "an Open resolution reached end-to-end must mark the PR as having a \
+         valid work item reference"
+    );
+}
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_true_closed_reference_fails_end_to_end() {
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("Fixes #9002".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::Closed);
+    let tracker_calls = fake_tracker.calls_handle();
+
+    let warden = MergeWarden::with_config(provider, verify_exists_e2e_config())
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert_eq!(tracker_calls.lock().unwrap().len(), 1);
+    assert!(
+        !result.work_item_referenced,
+        "a Closed resolution reached end-to-end must fail the work-item check"
+    );
+
+    let comments = warden.provider.get_comments();
+    assert!(
+        comments.iter().any(|c| {
+            c.body.contains(WORK_ITEM_COMMENT_MARKER) && c.body.to_lowercase().contains("closed")
+        }),
+        "the posted comment must name the Closed outcome specifically, got: {:?}",
+        comments
+    );
+}
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_false_default_never_reaches_injected_provider() {
+    // Defense in depth at the full-pipeline level: even though
+    // `verify_exists` defaults to `false`, explicitly assert the injected
+    // provider is never consulted when driven through the complete
+    // `process_pull_request` event path, not just the unit-level
+    // `check_work_item_reference` call.
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("Fixes #9003".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::Open);
+    let tracker_calls = fake_tracker.calls_handle();
+
+    let config = CurrentPullRequestValidationConfiguration {
+        verify_exists: false, // the default, asserted explicitly
+        tracker: crate::issue_tracking::TrackerConfig::GitHub,
+        ..Default::default()
+    };
+    let warden = MergeWarden::with_config(provider, config)
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert!(result.work_item_referenced);
+    assert_eq!(
+        tracker_calls.lock().unwrap().len(),
+        0,
+        "verify_exists=false must never reach the injected tracker provider, \
+         even through the full process_pull_request pipeline"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// communicate_pr_work_item_validity_status — the five new message bodies
+// ---------------------------------------------------------------------------
+
+fn work_item_pr_fixture() -> PullRequest {
+    PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("Fixes #42".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn test_all_seven_work_item_comment_bodies_are_pairwise_distinct() {
+    let provider = MockGitProvider::new();
+    let warden = MergeWarden::new(provider);
+    let pr = work_item_pr_fixture();
+
+    let scenarios: Vec<(&str, WorkItemValidationResult)> = vec![
+        (
+            "missing_reference",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: None,
+            },
+        ),
+        (
+            "config_error",
+            WorkItemValidationResult {
+                validation: ValidationResult::config_error("pattern failed to compile".to_string()),
+                outcome: None,
+            },
+        ),
+        (
+            "closed",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(WorkItemOutcome::Closed),
+            },
+        ),
+        (
+            "not_found",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(WorkItemOutcome::NotFound),
+            },
+        ),
+        (
+            "tracker_unreachable",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(WorkItemOutcome::TrackerUnreachable(
+                    "connection timed out".to_string(),
+                )),
+            },
+        ),
+        (
+            "authentication_failed",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(WorkItemOutcome::AuthenticationFailed(
+                    "token expired".to_string(),
+                )),
+            },
+        ),
+        (
+            "configuration_invalid",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(WorkItemOutcome::ConfigurationInvalid(
+                    "unknown tracker profile".to_string(),
+                )),
+            },
+        ),
+    ];
+
+    let mut bodies: Vec<(&str, String)> = Vec::new();
+    for (name, validation_result) in &scenarios {
+        let text = warden
+            .communicate_pr_work_item_validity_status("owner", "repo", &pr, validation_result)
+            .await;
+        assert!(
+            !text.is_empty(),
+            "scenario {name:?} must produce a non-empty comment body"
+        );
+        bodies.push((name, text));
+    }
+
+    for i in 0..bodies.len() {
+        for j in (i + 1)..bodies.len() {
+            assert_ne!(
+                bodies[i].1, bodies[j].1,
+                "comment bodies for {:?} and {:?} must be textually distinct, \
+                 both were: {:?}",
+                bodies[i].0, bodies[j].0, bodies[i].1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_work_item_closed_outcome_applies_missing_label_and_posts_comment() {
+    let provider = MockGitProvider::new();
+    let warden = MergeWarden::new(provider);
+    let pr = work_item_pr_fixture();
+    let validation_result = WorkItemValidationResult {
+        validation: ValidationResult::invalid(),
+        outcome: Some(WorkItemOutcome::Closed),
+    };
+
+    warden
+        .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
+        .await;
+
+    let labels = warden.provider.get_labels();
+    assert!(
+        labels.iter().any(|l| l.name == MISSING_WORK_ITEM_LABEL),
+        "a Closed outcome must still apply the missing-work-item label, \
+         exactly like the ordinary missing-reference path"
+    );
+
+    let comments = warden.provider.get_comments();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.body.contains(WORK_ITEM_COMMENT_MARKER)),
+        "a Closed outcome must post a work-item comment"
+    );
+}
+
+#[tokio::test]
+async fn test_work_item_outcome_comment_is_idempotent_across_repeated_calls() {
+    let provider = MockGitProvider::new();
+    let warden = MergeWarden::new(provider);
+    let pr = work_item_pr_fixture();
+    let validation_result = WorkItemValidationResult {
+        validation: ValidationResult::invalid(),
+        outcome: Some(WorkItemOutcome::NotFound),
+    };
+
+    warden
+        .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
+        .await;
+    warden
+        .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
+        .await;
+
+    let comments = warden.provider.get_comments();
+    let work_item_comments: Vec<_> = comments
+        .iter()
+        .filter(|c| c.body.contains(WORK_ITEM_COMMENT_MARKER))
+        .collect();
+    assert_eq!(
+        work_item_comments.len(),
+        1,
+        "an identical NotFound outcome posted twice must reuse the existing \
+         comment (delete-then-repost reconciliation is a no-op when the \
+         body is unchanged), never duplicate it"
     );
 }

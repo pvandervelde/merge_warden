@@ -1638,6 +1638,26 @@ pub struct CurrentPullRequestValidationConfiguration {
     /// [`RepositoryProvidedConfig::to_validation_config`] path).
     pub tracker: issue_trackers::TrackerConfig,
 
+    /// Operator-defined tracker connections, mirroring
+    /// [`ApplicationDefaults::tracker_profiles`] after the merge chain has
+    /// resolved it (Task 10.3). Needed so
+    /// [`crate::checks::check_work_item_reference`] can call
+    /// [`validate_tracker_configuration`] and
+    /// [`crate::tracker_provider::resolve_tracker_provider`] without a
+    /// separate parameter threaded through its own signature or
+    /// `MergeWarden::process_pull_request`'s call site — see Task 10's own
+    /// "app_defaults threading" design note for why this field, rather than
+    /// a new function parameter, was chosen.
+    ///
+    /// Populated from [`ApplicationDefaults::tracker_profiles`] by
+    /// [`PolicySet::to_validation_config`] and
+    /// [`CurrentPullRequestValidationConfiguration::from_app_defaults`].
+    /// The legacy, test-only [`RepositoryProvidedConfig::to_validation_config`]
+    /// path has no [`ApplicationDefaults`] reference available and always
+    /// defaults this to an empty map — acceptable because that path is not
+    /// reachable from any production call site (see its own doc comment).
+    pub tracker_profiles: HashMap<String, issue_trackers::TrackerProfile>,
+
     /// Configuration for PR size checking
     pub pr_size_check: PrSizeCheckConfig,
 
@@ -1692,6 +1712,7 @@ impl CurrentPullRequestValidationConfiguration {
             missing_work_item_label: app.default_missing_work_item_label.clone(),
             verify_exists: false,
             tracker: issue_trackers::TrackerConfig::default(),
+            tracker_profiles: app.tracker_profiles.clone(),
             pr_size_check: app.pr_size_check.clone(),
             change_type_labels: Some(app.change_type_labels.clone()),
             wip_check: app.wip_check.clone(),
@@ -1734,6 +1755,7 @@ impl CurrentPullRequestValidationConfiguration {
             missing_work_item_label,
             verify_exists: false,
             tracker: issue_trackers::TrackerConfig::default(),
+            tracker_profiles: HashMap::new(),
             pr_size_check: pr_size_check.unwrap_or_default(),
             change_type_labels: None, // Use default behavior for tests
             wip_check: WipCheckConfig::default(),
@@ -1758,6 +1780,7 @@ impl Default for CurrentPullRequestValidationConfiguration {
             missing_work_item_label: Some(MISSING_WORK_ITEM_LABEL.to_string()),
             verify_exists: false,
             tracker: issue_trackers::TrackerConfig::default(),
+            tracker_profiles: HashMap::new(),
             pr_size_check: PrSizeCheckConfig::default(),
             change_type_labels: None, // Default to None, will be populated from app defaults
             wip_check: WipCheckConfig::default(),
@@ -1994,6 +2017,12 @@ impl RepositoryProvidedConfig {
             // read from — no merge chain involved on this single-tier path.
             verify_exists: pr_policies.work_item_policies.verify_exists,
             tracker: pr_policies.work_item_policies.tracker.clone(),
+            // Legacy path: no `ApplicationDefaults` reference is available here
+            // (see this field's own doc comment) — always empty. Not reachable
+            // from any production call site; `resolve_pull_request_config` uses
+            // `PolicySet::to_validation_config` instead, which populates this
+            // for real.
+            tracker_profiles: HashMap::new(),
             pr_size_check,
             change_type_labels: self.change_type_labels.clone(),
             wip_check,
@@ -2725,6 +2754,7 @@ impl PolicySet {
             work_item_reference_pattern: self.work_item.pattern.clone(),
             verify_exists: self.work_item.verify_exists,
             tracker: self.work_item.tracker.clone(),
+            tracker_profiles: app_defaults.tracker_profiles.clone(),
             missing_work_item_label: self.work_item.label_if_missing.clone(),
             pr_size_check: self.size.clone(),
             change_type_labels: Some(self.change_type_labels.clone()),
@@ -3033,15 +3063,12 @@ pub fn validate_repository_scope_patterns(
 /// Tracker/Profile Resolution and Pattern Alignment") and
 /// `docs/spec/interfaces/issue-tracker.md` §3.7.
 ///
-/// `#[allow(dead_code)]`: not yet called from any production call site —
-/// wiring this into the async `check_work_item_reference` path is Task 10's
-/// responsibility, out of scope here. Task 6.9 only required the
-/// `verify_exists`/`tracker` field-reachability fix (making sure the merged
-/// `WorkItemPolicyConfig` values actually reach
-/// `CurrentPullRequestValidationConfiguration`), not this function's
-/// invocation. Exercised directly by the unit tests in `config_tests.rs` in
-/// the meantime.
-#[allow(dead_code)]
+/// Wired in for real (Task 10.3) from `crate::checks::check_work_item_reference`'s
+/// `verify_exists = true` branch, which constructs a synthetic
+/// `WorkItemPolicyConfig` from the already-flattened
+/// `CurrentPullRequestValidationConfiguration` fields and calls this function
+/// before attempting any resolution. Also exercised directly by the unit
+/// tests in `config_tests.rs`.
 pub(crate) fn validate_tracker_configuration(
     work_item: &WorkItemPolicyConfig,
     tracker_profiles: &HashMap<String, issue_trackers::TrackerProfile>,

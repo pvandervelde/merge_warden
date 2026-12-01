@@ -11,12 +11,14 @@
 
 use crate::{
     config::{BypassRule, CurrentPullRequestValidationConfiguration, VALID_PR_TYPES},
+    issue_tracking::{IssueTrackerProvider, WorkItemReference},
     size::PrSizeInfo,
     validation_result::{BypassInfo, BypassRuleType, ValidationResult},
 };
 use merge_warden_developer_platforms::models::{PullRequest, PullRequestFile, User};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -891,23 +893,249 @@ pub fn check_pr_title(
     }
 }
 
+/// The reason a `verify_exists = true` work-item check failed, once at least
+/// one reference was extracted from the PR body and submitted for
+/// resolution against the configured issue tracker.
+///
+/// This is a five-way distinction. ADR-007 point 8 requires the first four
+/// variants ([`Closed`][Self::Closed], [`NotFound`][Self::NotFound],
+/// [`TrackerUnreachable`][Self::TrackerUnreachable],
+/// [`AuthenticationFailed`][Self::AuthenticationFailed]) to "remain a
+/// required, user-visible distinction in every implementation and every
+/// test suite." [`ConfigurationInvalid`][Self::ConfigurationInvalid] is a
+/// Task-10 addition on top of that mandated set: it separates "the
+/// tracker/profile *configuration itself* was rejected before any network
+/// attempt" (unknown profile, profile/tracker kind mismatch, invalid
+/// project-scoping identifier, or a non-GitHub tracker left at the
+/// GitHub-shaped default pattern — see
+/// [`crate::config::validate_tracker_configuration`]) from
+/// [`AuthenticationFailed`][Self::AuthenticationFailed], which the task's own
+/// binding design note reserves for a credential the tracker itself
+/// rejected (or a resolvable-but-unavailable GitHub default). Flagged for
+/// Security Reviewer: this fifth case is an interpretive addition, not a
+/// literal requirement of ADR-007 point 8's four-way list.
+///
+/// # Examples
+///
+/// ```
+/// use merge_warden_core::checks::WorkItemOutcome;
+///
+/// let outcome = WorkItemOutcome::TrackerUnreachable("connection timed out".to_string());
+/// assert!(matches!(outcome, WorkItemOutcome::TrackerUnreachable(_)));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkItemOutcome {
+    /// At least one resolved reference exists but none is open — the
+    /// first-encountered reference (in extraction order) resolved to
+    /// `WorkItemResolution::Found { state: WorkItemState::Closed }`.
+    Closed,
+
+    /// No resolved reference matched a real work item — the
+    /// first-encountered reference resolved to `WorkItemResolution::NotFound`
+    /// (does not exist, inaccessible, or beyond the per-event cap).
+    NotFound,
+
+    /// The configured tracker could not be reached at all while resolving
+    /// the first-encountered reference whose resolution failed this way —
+    /// `IssueTrackerError::RequestFailed`'s message, verbatim.
+    TrackerUnreachable(String),
+
+    /// The configured tracker rejected the credential presented
+    /// (`IssueTrackerError::AuthenticationFailed`), or `resolve_tracker_provider`
+    /// itself could not produce a provider for a resolvable identity (its own
+    /// `IssueTrackerError::InvalidConfiguration`, e.g. a `GitHub`-kind tracker
+    /// selected with no GitHub default provider injected) — the underlying
+    /// message, verbatim.
+    AuthenticationFailed(String),
+
+    /// The tracker/profile *configuration itself* was rejected by
+    /// [`crate::config::validate_tracker_configuration`] before any
+    /// resolution attempt was made. Never reflects a tracker response — see
+    /// this enum's own doc comment for why this is distinct from
+    /// [`AuthenticationFailed`][Self::AuthenticationFailed].
+    ConfigurationInvalid(String),
+}
+
+/// The result of validating a PR's work-item reference(s), combining the
+/// underlying pass/fail/bypass/config-error outcome with, when relevant, a
+/// structured [`WorkItemOutcome`] diagnosing *why* a `verify_exists = true`
+/// resolution attempt failed.
+///
+/// Mirrors [`TitleValidationResult`]'s shape exactly — see that type's own
+/// doc comment for the precedent this type follows. `outcome` is:
+///
+/// - `None` when the check passed (valid content or bypassed), when the
+///   configured `work_item_reference_pattern` itself failed to compile
+///   (`validation.config_error`), when no reference-shaped text was found in
+///   the PR body at all (the pre-existing "missing reference" path, left
+///   byte-for-byte unchanged), or whenever `verify_exists` is `false` (the
+///   default — syntactic-only behaviour, identical to pre-Task-10 behaviour).
+/// - `Some(_)` only when `verify_exists = true`, at least one reference was
+///   extracted from the PR body, and resolution did not produce an aggregate
+///   pass. See [`check_work_item_reference`]'s own doc comment for the
+///   extraction and aggregation rules.
+///
+/// The delegation methods [`is_valid`], [`was_bypassed`], and [`bypass_info`]
+/// forward to the inner [`crate::validation_result::ValidationResult`] so
+/// that existing call sites do not need invasive changes.
+///
+/// # Examples
+///
+/// ```
+/// use merge_warden_core::checks::{WorkItemOutcome, WorkItemValidationResult};
+/// use merge_warden_core::validation_result::ValidationResult;
+///
+/// let result = WorkItemValidationResult {
+///     validation: ValidationResult::invalid(),
+///     outcome: Some(WorkItemOutcome::NotFound),
+/// };
+/// assert!(!result.is_valid());
+/// assert!(!result.was_bypassed());
+/// assert_eq!(result.outcome, Some(WorkItemOutcome::NotFound));
+/// ```
+///
+/// [`is_valid`]: WorkItemValidationResult::is_valid
+/// [`was_bypassed`]: WorkItemValidationResult::was_bypassed
+/// [`bypass_info`]: WorkItemValidationResult::bypass_info
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkItemValidationResult {
+    /// The underlying validation outcome (valid, invalid, bypassed, or config_error).
+    pub validation: ValidationResult,
+
+    /// Structured diagnosis, present only per the rules documented above.
+    pub outcome: Option<WorkItemOutcome>,
+}
+
+impl WorkItemValidationResult {
+    /// Returns `true` if validation passed (either valid content or bypassed).
+    ///
+    /// Delegates to [`ValidationResult::is_valid`][crate::validation_result::ValidationResult::is_valid].
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.validation.is_valid()
+    }
+
+    /// Returns `true` if validation passed due to a bypass rule.
+    ///
+    /// Delegates to [`ValidationResult::was_bypassed`][crate::validation_result::ValidationResult::was_bypassed].
+    #[must_use]
+    pub fn was_bypassed(&self) -> bool {
+        self.validation.was_bypassed()
+    }
+
+    /// Returns the bypass information if a bypass was used, or `None` otherwise.
+    ///
+    /// Delegates to [`ValidationResult::bypass_info`][crate::validation_result::ValidationResult::bypass_info].
+    #[must_use]
+    pub fn bypass_info(&self) -> Option<&BypassInfo> {
+        self.validation.bypass_info()
+    }
+}
+
+/// Extracts every distinct, non-overlapping work-item reference from `body`,
+/// in order of first appearance, deduplicating identical keys.
+///
+/// # Key derivation (Task 10 design decision)
+///
+/// `regex`'s own capture group 2 is used as the key when present —
+/// [`crate::config::WORK_ITEM_REGEX`]'s own group 2 isolates the
+/// reference-identifier token (e.g. `"#123"`, `"GH-456"`, a full URL, or
+/// `"owner/repo#789"`) from its keyword-prefix group 1 (`"fixes"`,
+/// `"closes"`, ...). A custom operator-configured pattern with no capture
+/// groups at all falls back to the whole match (group 0).
+///
+/// The captured text is **not** further normalised — a leading `#`/`GH-`
+/// prefix, if present, is preserved verbatim in [`WorkItemReference::key`].
+/// Per-tracker-kind native-key normalisation (e.g. GitHub expecting a bare
+/// numeral) is explicitly deferred past Task 10's scope; flagged for
+/// Security/Architecture review before `verify_exists` is relied upon
+/// against a non-GitHub tracker in production.
+///
+/// Every reference built here has `cross_project: None` — Task 10 does not
+/// parse `owner/repo#N` into a [`crate::issue_tracking::CrossProjectHint`]
+/// (Task 11's job).
+fn extract_work_item_references(regex: &Regex, body: &str) -> Vec<WorkItemReference> {
+    let mut seen = HashSet::new();
+    let mut refs = Vec::new();
+    for caps in regex.captures_iter(body) {
+        let key = caps
+            .get(2)
+            .or_else(|| caps.get(0))
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default();
+        if seen.insert(key.clone()) {
+            refs.push(WorkItemReference {
+                key,
+                cross_project: None,
+            });
+        }
+    }
+    refs
+}
+
 /// Checks if the PR body contains a reference to a work item or GitHub issue,
-/// with support for bypass rules.
+/// with support for bypass rules and, when `verify_exists` is enabled,
+/// live verification against a configured issue tracker (ADR-007).
 ///
 /// This function first checks if the PR author can bypass work item validation
 /// according to the configured bypass rules. If bypass is allowed, the function
 /// returns a successful result with bypass information. Otherwise, it performs
 /// the standard work item reference validation.
 ///
+/// # `verify_exists = false` (the default)
+///
+/// Absolute no-op path, byte-for-byte unchanged from pre-Task-10 behaviour: a
+/// reference-shaped match (`regex.is_match(body)`) is sufficient. This branch
+/// NEVER constructs a tracker provider, NEVER touches
+/// [`crate::tracker_provider::resolve_tracker_provider`] or the per-event
+/// resolution cache, and never even inspects `current_configuration.tracker`.
+///
+/// # `verify_exists = true`
+///
+/// 1. [`crate::config::validate_tracker_configuration`] runs first, before any
+///    resolution attempt — an unknown profile, a profile/tracker kind
+///    mismatch, an invalid project-scoping identifier, or a non-GitHub
+///    tracker left at the GitHub-shaped default pattern short-circuits with
+///    [`WorkItemOutcome::ConfigurationInvalid`] and never reaches a
+///    partially-resolved tracker call.
+/// 2. Every distinct work-item reference is extracted from `pr.body` via
+///    [`extract_work_item_references`]. An empty extraction (no
+///    reference-shaped text at all) falls back to the pre-existing
+///    "missing reference" outcome (`outcome: None`) — `verify_exists` never
+///    changes the message for a PR body with no candidate reference text.
+/// 3. Extracted references are capped at
+///    [`crate::config::MAX_WORK_ITEM_REFERENCES_PER_EVENT`] via
+///    [`crate::tracker_provider::cap_work_item_references`]; references
+///    beyond the cap are treated as `WorkItemResolution::NotFound` without
+///    ever being sent to the tracker.
+/// 4. **Aggregation rule**: the check passes when **at least one** resolved
+///    reference is `WorkItemResolution::Found { state: WorkItemState::Open }`.
+///    Otherwise it fails, and the reported [`WorkItemOutcome`] reflects the
+///    **first** non-`Open` outcome encountered, in extraction order — not
+///    the "worst" or "best" outcome among several. This mirrors the
+///    pre-Task-10 single-reference semantics (`regex.is_match` — any one
+///    match passes) extended naturally to the multi-reference case.
+///
 /// # Arguments
 ///
 /// * `pr` - The pull request to check
 /// * `bypass_rules` - The bypass rules configuration
+/// * `current_configuration` - The resolved validation configuration for this PR
+/// * `repo_owner` - Owner of the repository the PR lives in. Used only to
+///   derive the tracker-resolution-cache identity for a bare
+///   `TrackerConfig::GitHub` selection (which carries no owner/repo of its
+///   own — it implicitly means "this PR's own repository").
+/// * `repo_name` - Name of the repository the PR lives in. See `repo_owner`.
+/// * `github_tracker_provider` - The caller-supplied GitHub-default
+///   [`IssueTrackerProvider`], if one was injected via
+///   [`crate::MergeWarden::with_github_tracker_provider`]. Only consulted
+///   when `verify_exists = true` and the resolved tracker kind is `GitHub`.
 ///
 /// # Returns
 ///
-/// A `ValidationResult` indicating whether a work item reference was found
-/// or if the validation was bypassed
+/// A [`WorkItemValidationResult`] indicating whether a work item reference
+/// was found (and, when `verify_exists = true`, resolved to an open work
+/// item), or if the validation was bypassed.
 ///
 /// # Examples
 ///
@@ -916,6 +1144,7 @@ pub fn check_pr_title(
 /// use merge_warden_core::checks::check_work_item_reference;
 /// use merge_warden_core::config::{BypassRule, CurrentPullRequestValidationConfiguration};
 ///
+/// # async fn example() {
 /// // PR author who can bypass validation
 /// let bypass_user = User {
 ///     id: 123,
@@ -935,15 +1164,28 @@ pub fn check_pr_title(
 /// let bypass_rule = BypassRule::new(true, vec!["bypass-user".to_string()]);
 /// let config = CurrentPullRequestValidationConfiguration::default();
 ///
-/// let result = check_work_item_reference(&pr_with_bypass, &bypass_rule, &config);
+/// let result = check_work_item_reference(
+///     &pr_with_bypass,
+///     &bypass_rule,
+///     &config,
+///     "owner",
+///     "repo",
+///     None,
+/// )
+/// .await;
 /// assert!(result.is_valid()); // Bypassed, so returns true
 /// assert!(result.was_bypassed()); // Indicates bypass was used
+/// # }
+/// # tokio::runtime::Runtime::new().unwrap().block_on(example());
 /// ```
-pub fn check_work_item_reference(
+pub async fn check_work_item_reference(
     pr: &PullRequest,
     bypass_rules: &BypassRule,
     current_configuration: &CurrentPullRequestValidationConfiguration,
-) -> ValidationResult {
+    repo_owner: &str,
+    repo_name: &str,
+    github_tracker_provider: Option<&dyn IssueTrackerProvider>,
+) -> WorkItemValidationResult {
     // Check if the user can bypass work item validation
     let user = pr.author.as_ref();
     if bypass_rules.can_bypass_validation(user) {
@@ -952,7 +1194,10 @@ pub fn check_work_item_reference(
             user: user.unwrap().login.clone(), // Safe unwrap since can_bypass_validation checks user existence
         };
 
-        return ValidationResult::bypassed(bypass_info);
+        return WorkItemValidationResult {
+            validation: ValidationResult::bypassed(bypass_info),
+            outcome: None,
+        };
     }
 
     // Validate/compile the configured pattern through the process-wide
@@ -968,21 +1213,83 @@ pub fn check_work_item_reference(
             // (via its `Display` impl) — the maintainer-facing framing is
             // applied exactly once, by `config_error_comment_body` in
             // `lib.rs`. See the matching comment in `check_pr_title` above.
-            return ValidationResult::config_error(e.to_string());
+            return WorkItemValidationResult {
+                validation: ValidationResult::config_error(e.to_string()),
+                outcome: None,
+            };
         }
     };
 
-    // If no bypass and the pattern is valid, perform normal validation
-    match &pr.body {
-        Some(body) => {
-            if regex.is_match(body) {
-                ValidationResult::valid()
-            } else {
-                ValidationResult::invalid()
+    // `verify_exists = false` (the default): absolute no-op path, identical
+    // to pre-Task-10 behaviour. Deliberately does NOT touch
+    // `current_configuration.tracker`, the tracker-provider factory, or the
+    // resolution cache.
+    if !current_configuration.verify_exists {
+        return match &pr.body {
+            Some(body) => {
+                if regex.is_match(body) {
+                    WorkItemValidationResult {
+                        validation: ValidationResult::valid(),
+                        outcome: None,
+                    }
+                } else {
+                    WorkItemValidationResult {
+                        validation: ValidationResult::invalid(),
+                        outcome: None,
+                    }
+                }
             }
-        }
-        None => ValidationResult::invalid(),
+            None => WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: None,
+            },
+        };
     }
+
+    // `verify_exists = true`: validate the tracker/profile configuration
+    // itself BEFORE any extraction or resolution attempt (issue-tracker.md
+    // §9.2: "unknown-profile / kind-mismatch / pattern-misalignment configs
+    // never reach a partially-resolved tracker call").
+    let synthetic_work_item_policy = crate::config::WorkItemPolicyConfig {
+        required: current_configuration.enforce_work_item_references,
+        pattern: current_configuration.work_item_reference_pattern.clone(),
+        label_if_missing: current_configuration.missing_work_item_label.clone(),
+        verify_exists: true,
+        tracker: current_configuration.tracker.clone(),
+    };
+    if let Err(e) = crate::config::validate_tracker_configuration(
+        &synthetic_work_item_policy,
+        &current_configuration.tracker_profiles,
+    ) {
+        return WorkItemValidationResult {
+            validation: ValidationResult::invalid(),
+            outcome: Some(WorkItemOutcome::ConfigurationInvalid(e.to_string())),
+        };
+    }
+
+    let extracted = extract_work_item_references(&regex, pr.body.as_deref().unwrap_or(""));
+    if extracted.is_empty() {
+        // No reference-shaped text at all: identical to the pre-existing
+        // "missing reference" path. `verify_exists` never changes this
+        // message — there is nothing to verify.
+        return WorkItemValidationResult {
+            validation: ValidationResult::invalid(),
+            outcome: None,
+        };
+    }
+
+    // Task 10.4/10.5 (resolve + aggregate): deliberately left as a stub for
+    // the RED phase — these parameters are reserved for the real
+    // implementation (cap_work_item_references, resolve_tracker_provider,
+    // WORK_ITEM_RESOLUTION_CACHE.get_or_resolve, and the first-non-Open
+    // aggregation rule documented on this function's own doc comment).
+    let _ = (repo_owner, repo_name, github_tracker_provider);
+    todo!(
+        "Task 10.4/10.5: resolve {} extracted work-item reference(s) against the \
+         configured tracker and aggregate per the first-non-Open rule documented on \
+         check_work_item_reference's own doc comment",
+        extracted.len()
+    );
 }
 
 /// Validates PR size based on file changes and configuration.

@@ -394,7 +394,9 @@ fn test_resolve_tracker_provider_propagates_factory_unknown_profile_error_for_no
 
     match result {
         Err(IssueTrackerError::InvalidConfiguration(_)) => {}
-        Ok(_) => panic!("expected Err(InvalidConfiguration(_)) propagated from the factory, got Ok(_)"),
+        Ok(_) => {
+            panic!("expected Err(InvalidConfiguration(_)) propagated from the factory, got Ok(_)")
+        }
         Err(other) => {
             panic!("expected InvalidConfiguration(_) propagated from the factory, got Err({other})")
         }

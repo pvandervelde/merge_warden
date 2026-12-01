@@ -309,6 +309,50 @@ fn config_error_comment_body(field_name: &str, config_error: &str) -> String {
     )
 }
 
+/// Renders the dedicated comment body for a `verify_exists = true` work-item
+/// resolution failure (Task 10, ADR-007 point 8).
+///
+/// Each of the five [`checks::WorkItemOutcome`] variants renders a distinct
+/// message, textually distinguishable from each other and from both the
+/// ordinary missing-reference body and [`config_error_comment_body`]'s body
+/// — required so a PR author (and any text-based test assertion) can tell,
+/// from the comment alone, which of the five failure modes occurred.
+fn work_item_outcome_comment_body(outcome: &checks::WorkItemOutcome) -> String {
+    match outcome {
+        checks::WorkItemOutcome::Closed => {
+            "⚠️ The referenced work item exists but is **closed**. Reference an \
+             open work item, or reopen the existing one, before this PR can be merged."
+                .to_string()
+        }
+        checks::WorkItemOutcome::NotFound => {
+            "⚠️ The referenced work item **could not be found** on the configured \
+             issue tracker. Double-check the reference and the tracker configuration."
+                .to_string()
+        }
+        checks::WorkItemOutcome::TrackerUnreachable(detail) => {
+            format!(
+                "⚠️ The configured issue tracker **could not be reached** while \
+                 verifying the work item reference: {detail}. This may be a \
+                 transient problem — try again shortly."
+            )
+        }
+        checks::WorkItemOutcome::AuthenticationFailed(detail) => {
+            format!(
+                "⚠️ The configured issue tracker **rejected the credential** used \
+                 to verify the work item reference: {detail}. A repository \
+                 maintainer must correct the tracker credential/configuration."
+            )
+        }
+        checks::WorkItemOutcome::ConfigurationInvalid(detail) => {
+            format!(
+                "⚠️ The configured work-item **tracker configuration is invalid** \
+                 and could not be evaluated: {detail}. A repository maintainer \
+                 must correct this configuration before this check can run."
+            )
+        }
+    }
+}
+
 impl<P: PullRequestProvider + ConfigFetcher + std::fmt::Debug> MergeWarden<P> {
     /// Checks if the PR title follows the Conventional Commits format.
     ///
@@ -341,12 +385,24 @@ impl<P: PullRequestProvider + ConfigFetcher + std::fmt::Debug> MergeWarden<P> {
     /// # Arguments
     ///
     /// * `pr` - The pull request to check
+    /// * `repo_owner` - Owner of the repository the PR lives in (needed only
+    ///   to derive the tracker-resolution-cache identity for a bare
+    ///   `TrackerConfig::GitHub` selection; see
+    ///   `checks::check_work_item_reference`'s own doc comment).
+    /// * `repo_name` - Name of the repository the PR lives in. See `repo_owner`.
     ///
     /// # Returns
     ///
-    /// A `ValidationResult` containing validation status and bypass information
+    /// A `checks::WorkItemValidationResult` containing validation status,
+    /// bypass information, and (when `verify_exists = true` and resolution
+    /// failed) a structured [`checks::WorkItemOutcome`].
     #[instrument(fields(rule_name = "work_item"))]
-    fn check_work_item_reference(&self, pr: &PullRequest) -> validation_result::ValidationResult {
+    async fn check_work_item_reference(
+        &self,
+        pr: &PullRequest,
+        repo_owner: &str,
+        repo_name: &str,
+    ) -> checks::WorkItemValidationResult {
         debug!(
             pull_request = pr.number,
             "Checking work item reference in PR description"
@@ -355,7 +411,11 @@ impl<P: PullRequestProvider + ConfigFetcher + std::fmt::Debug> MergeWarden<P> {
             pr,
             self.config.bypass_rules.work_item_convention(),
             &self.config,
+            repo_owner,
+            repo_name,
+            self.github_tracker_provider.as_ref().map(|p| p.0.as_ref()),
         )
+        .await
     }
 
     /// Checks the size of the PR based on file changes.
@@ -1052,6 +1112,7 @@ Please update the PR title to match the conventional commit message guidelines."
     /// * `repo_name` - The name of the repository
     /// * `pr` - The pull request to validate
     /// * `validation_result` - The result of work item validation including bypass information
+    ///   and, when `verify_exists = true` resolution failed, a structured [`checks::WorkItemOutcome`]
     ///
     /// # Returns
     ///
@@ -1062,7 +1123,7 @@ Please update the PR title to match the conventional commit message guidelines."
         repo_owner: &str,
         repo_name: &str,
         pr: &PullRequest,
-        validation_result: &validation_result::ValidationResult,
+        validation_result: &checks::WorkItemValidationResult,
     ) -> String {
         info!(
             repository_owner = repo_owner,
@@ -1157,14 +1218,21 @@ Please update the PR title to match the conventional commit message guidelines."
                 .map(|c| (c.id, c.body.clone()))
                 .collect();
 
-            let comment_text = if let Some(config_error) = validation_result.config_error.as_ref() {
-                // ADR-006: the configured `work_item_reference_pattern` itself is
-                // broken (too long or uncompilable) — a configuration problem, not
-                // a "no reference found" content problem, so it gets a dedicated
-                // message instead of the ordinary missing-reference body.
-                config_error_comment_body("work_item_reference_pattern", config_error)
-            } else {
-                r#"
+            let comment_text =
+                if let Some(config_error) = validation_result.validation.config_error.as_ref() {
+                    // ADR-006: the configured `work_item_reference_pattern` itself is
+                    // broken (too long or uncompilable) — a configuration problem, not
+                    // a "no reference found" content problem, so it gets a dedicated
+                    // message instead of the ordinary missing-reference body.
+                    config_error_comment_body("work_item_reference_pattern", config_error)
+                } else if let Some(outcome) = validation_result.outcome.as_ref() {
+                    // Task 10 (ADR-007 point 8): `verify_exists = true` resolution
+                    // failed for a reason distinct from "no reference text found at
+                    // all" — render one of the five textually-distinguishable
+                    // bodies instead of the ordinary missing-reference wording.
+                    work_item_outcome_comment_body(outcome)
+                } else {
+                    r#"
 The pull request body needs improvement:
 
 The PR body is missing a valid work item reference.
@@ -1179,8 +1247,8 @@ The PR body is missing a valid work item reference.
     * relates to #7890
 
 Please update the PR body to include a valid work item reference."#
-                    .to_string()
-            };
+                        .to_string()
+                };
             let comment = format!(
                 "{prefix}{text}",
                 prefix = WORK_ITEM_COMMENT_MARKER,
@@ -2552,9 +2620,13 @@ Please update the PR body to include a valid work item reference."#
 
         // Check that the PR body has a reference to a work item if enabled
         let work_item_result = if self.config.enforce_work_item_references {
-            self.check_work_item_reference(&pr)
+            self.check_work_item_reference(&pr, repo_owner, repo_name)
+                .await
         } else {
-            validation_result::ValidationResult::valid()
+            checks::WorkItemValidationResult {
+                validation: validation_result::ValidationResult::valid(),
+                outcome: None,
+            }
         };
 
         // Fetch PR files unconditionally — needed for both size analysis and config
