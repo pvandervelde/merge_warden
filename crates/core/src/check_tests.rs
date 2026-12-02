@@ -2365,7 +2365,43 @@ fn should_populate_and_read_the_shared_compiled_pattern_cache_via_check_pr_title
 
 use crate::config::MAX_WORK_ITEM_REFERENCES_PER_EVENT;
 use std::collections::HashMap as TrackerProfileMap;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Mutex as CallLog;
+
+/// Monotonic counter used ONLY by the Tier 3 property tests below
+/// (`prop_aggregation_matches_first_non_open_rule`,
+/// `prop_cap_boundary_holds_through_full_pipeline`) to mint a fresh,
+/// never-repeated `(repo_owner, repo_name)` pair for every proptest-generated
+/// case.
+///
+/// Why this is needed: `check_work_item_reference` consults the process-wide
+/// `WORK_ITEM_RESOLUTION_CACHE` (correct, required production behaviour --
+/// it is the same singleton-cache pattern as `COMPILED_PATTERN_CACHE`, and
+/// several other tests in this file rely on its cross-call persistence
+/// within one test process). `tracker_identity` for a bare
+/// `TrackerConfig::GitHub` is derived from `repo_owner`/`repo_name`
+/// (`tracker_provider::tracker_identity`), so if every proptest case for a
+/// given property test reused the SAME fixed owner/repo strings, two
+/// different generated cases that happen to construct a
+/// `WorkItemReference` with the same key (trivially true for
+/// `prop_cap_boundary_holds_through_full_pipeline`, whose reference keys are
+/// always derived the same deterministic way) would collide in the shared
+/// cache: the second case would silently observe the first case's cached
+/// resolution/call-count instead of exercising its own fresh resolve() calls.
+/// Minting a globally-unique repo pair per case sidesteps the collision
+/// without needing to disable or bypass the cache itself.
+static PROPTEST_CACHE_IDENTITY_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns a `(repo_owner, repo_name)` pair guaranteed to be unique across
+/// every call made during this test process's lifetime -- see
+/// [`PROPTEST_CACHE_IDENTITY_COUNTER`].
+fn unique_prop_test_repo_identity(test_name: &str) -> (String, String) {
+    let n = PROPTEST_CACHE_IDENTITY_COUNTER.fetch_add(1, AtomicOrdering::SeqCst);
+    (
+        format!("task10-{test_name}-owner-{n}"),
+        format!("task10-{test_name}-repo-{n}"),
+    )
+}
 
 /// Canned [`IssueTrackerProvider::resolve`] outcome for one
 /// [`ScriptedTrackerProvider`] key. A separate, `Clone`-able enum (rather
@@ -3604,12 +3640,19 @@ proptest! {
             let config =
                 verify_exists_config(TrackerConfig::GitHub, WORK_ITEM_REGEX, no_tracker_profiles());
 
+            // Mint a never-before-used (repo_owner, repo_name) pair for THIS
+            // proptest case -- see `PROPTEST_CACHE_IDENTITY_COUNTER`'s doc
+            // comment. Without this, every case would share the same
+            // `tracker_identity` and could observe a prior case's cached
+            // resolution for an identically-keyed reference.
+            let (repo_owner, repo_name) = unique_prop_test_repo_identity("prop-aggregation");
+
             let result = check_work_item_reference(
                 &pr,
                 &bypass_rule,
                 &config,
-                "task10-prop-owner",
-                "task10-prop-repo",
+                &repo_owner,
+                &repo_name,
                 Some(&provider),
             )
             .await;
@@ -3636,12 +3679,21 @@ proptest! {
                 verify_exists_config(TrackerConfig::GitHub, WORK_ITEM_REGEX, no_tracker_profiles());
             let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub);
 
+            // Mint a never-before-used (repo_owner, repo_name) pair for THIS
+            // proptest case -- every case here constructs references with
+            // the SAME deterministic keys (`body_with_n_distinct_references`),
+            // so reusing a fixed owner/repo across cases would let a later,
+            // smaller-`n` case's resolve() calls be served from an earlier,
+            // larger-`n` case's cache entries instead of actually calling
+            // the provider. See `PROPTEST_CACHE_IDENTITY_COUNTER`.
+            let (repo_owner, repo_name) = unique_prop_test_repo_identity("prop-cap-boundary");
+
             let _ = check_work_item_reference(
                 &pr,
                 &bypass_rule,
                 &config,
-                "task10-propcap-owner",
-                "task10-propcap-repo",
+                &repo_owner,
+                &repo_name,
                 Some(&provider),
             )
             .await;
