@@ -1315,26 +1315,45 @@ pub async fn check_work_item_reference(
         repo_name,
     );
 
+    resolve_and_aggregate_references(&capped, &identity, provider).await
+}
+
+/// Resolves every [`CappedReference`][crate::tracker_provider::CappedReference]
+/// in `capped` (Task 10.4), in order, then applies Task 10.5's aggregation
+/// rule to produce the final [`WorkItemValidationResult`].
+///
+/// A [`CappedReference::ToResolve`][crate::tracker_provider::CappedReference::ToResolve]
+/// entry is resolved through the process-wide
+/// [`crate::tracker_provider::WORK_ITEM_RESOLUTION_CACHE`]; a
+/// [`CappedReference::PreResolvedNotFound`][crate::tracker_provider::CappedReference::PreResolvedNotFound]
+/// entry never touches the cache or the tracker — its deterministic
+/// `WorkItemResolution::NotFound` outcome is read via
+/// [`CappedReference::pre_resolved`][crate::tracker_provider::CappedReference::pre_resolved]
+/// instead of being re-derived here.
+///
+/// **Aggregation rule**: the check passes when **at least one** resolution
+/// is `Found { state: Open }`. Otherwise it fails, and the reported
+/// [`WorkItemOutcome`] reflects the **first** non-`Open` outcome encountered,
+/// in extraction order — never the "worst" or "best" outcome among several.
+async fn resolve_and_aggregate_references(
+    capped: &[crate::tracker_provider::CappedReference],
+    identity: &str,
+    provider: &dyn IssueTrackerProvider,
+) -> WorkItemValidationResult {
     let mut resolutions: Vec<Result<WorkItemResolution, IssueTrackerError>> =
         Vec::with_capacity(capped.len());
-    for capped_reference in &capped {
-        let resolution = match capped_reference {
-            crate::tracker_provider::CappedReference::ToResolve(reference) => {
+    for capped_reference in capped {
+        let resolution = match capped_reference.pre_resolved() {
+            Some(pre) => Ok(pre),
+            None => {
                 crate::tracker_provider::WORK_ITEM_RESOLUTION_CACHE
-                    .get_or_resolve(&identity, provider, reference)
+                    .get_or_resolve(identity, provider, capped_reference.reference())
                     .await
-            }
-            crate::tracker_provider::CappedReference::PreResolvedNotFound(_) => {
-                Ok(WorkItemResolution::NotFound)
             }
         };
         resolutions.push(resolution);
     }
 
-    // Task 10.5 (aggregation rule): pass iff AT LEAST ONE resolved
-    // reference is `Found { state: Open }`; otherwise report the FIRST
-    // non-Open outcome encountered, in extraction order — never the
-    // "worst" or "best" outcome among several.
     let passes = resolutions.iter().any(|resolution| {
         matches!(
             resolution,
