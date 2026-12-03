@@ -1614,9 +1614,9 @@ pub fn extract_closing_issue_reference(body: &str) -> Option<IssueReference> {
 ///
 /// Reuses the same `owner/repo#N` / full-GitHub-URL recognition heuristic
 /// already shipped for issue-metadata propagation's
-/// [`IssueReference::CrossRepo`] (the branches [`extract_closing_issue_reference`]
-/// now delegates to this function), shared with
-/// [`extract_work_item_references`]'s `WorkItemReference.cross_project`
+/// [`IssueReference::CrossRepo`] (the branches both [`extract_closing_issue_reference`]
+/// and [`extract_any_issue_reference`] now delegate to this function),
+/// shared with [`extract_work_item_references`]'s `WorkItemReference.cross_project`
 /// population (Task 11.1, `docs/spec/interfaces/issue-tracker.md` §5).
 ///
 /// Recognises exactly two cross-project shapes:
@@ -1698,21 +1698,7 @@ fn parse_full_github_url_shape(text: &str) -> Option<(Option<CrossProjectHint>, 
     let path = &rest[..marker_index];
     let issue_number = &rest[marker_index + MARKER.len()..];
 
-    if issue_number.is_empty() || !issue_number.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-
-    let (owner, repo) = path.split_once('/')?;
-    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
-        return None;
-    }
-
-    Some((
-        Some(CrossProjectHint {
-            project: format!("{owner}/{repo}"),
-        }),
-        issue_number,
-    ))
+    build_cross_project_hint(path, issue_number)
 }
 
 /// Classifies `text` as the short cross-project form (`{owner}/{repo}#{n}`).
@@ -1723,11 +1709,29 @@ fn parse_owner_repo_hash_shape(text: &str) -> Option<(Option<CrossProjectHint>, 
     let hash_index = text.find('#')?;
     let (before, after) = (&text[..hash_index], &text[hash_index + 1..]);
 
-    if after.is_empty() || !after.chars().all(|c| c.is_ascii_digit()) {
+    build_cross_project_hint(before, after)
+}
+
+/// Shared tail of both [`parse_full_github_url_shape`] and
+/// [`parse_owner_repo_hash_shape`]: validates an already-split `owner/repo`
+/// candidate (not yet divided on `/`) together with an already-isolated
+/// issue-number candidate, and — only if both are well-formed — builds the
+/// `(Some(CrossProjectHint), bare_key)` pair both callers return.
+///
+/// `owner_repo` must split on its *first* `/` into two non-empty halves with
+/// no further `/` inside the second half (`repo`); `number_text` must be
+/// non-empty and every byte an ASCII digit. Returns `None` the moment either
+/// check fails — callers propagate that `None` as their own "not this
+/// shape" result via `?`/an `if let`.
+fn build_cross_project_hint<'a>(
+    owner_repo: &str,
+    number_text: &'a str,
+) -> Option<(Option<CrossProjectHint>, &'a str)> {
+    if number_text.is_empty() || !number_text.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
 
-    let (owner, repo) = before.split_once('/')?;
+    let (owner, repo) = owner_repo.split_once('/')?;
     if owner.is_empty() || repo.is_empty() || repo.contains('/') {
         return None;
     }
@@ -1736,7 +1740,7 @@ fn parse_owner_repo_hash_shape(text: &str) -> Option<(Option<CrossProjectHint>, 
         Some(CrossProjectHint {
             project: format!("{owner}/{repo}"),
         }),
-        after,
+        number_text,
     ))
 }
 
@@ -1781,12 +1785,29 @@ pub fn extract_any_issue_reference(body: &str) -> Option<IssueReference> {
     //   2: full reference text
     //   3: issue number from #NNN            (same-repo)
     //   4: issue number from GH-NNN          (same-repo)
-    //   5: owner from full GitHub URL        (cross-repo)
-    //   6: repo  from full GitHub URL        (cross-repo)
-    //   7: issue number from full GitHub URL (cross-repo)
-    //   8: owner from owner/repo#NNN         (cross-repo, dots allowed)
-    //   9: repo  from owner/repo#NNN         (cross-repo, dots allowed)
-    //  10: issue number from owner/repo#NNN  (cross-repo)
+    //   5: owner from full GitHub URL        (cross-repo; retained in the
+    //      compiled pattern but no longer read directly here — see below)
+    //   6: repo  from full GitHub URL        (cross-repo; ditto)
+    //   7: issue number from full GitHub URL (cross-repo; ditto)
+    //   8: owner from owner/repo#NNN         (cross-repo, dots allowed; ditto)
+    //   9: repo  from owner/repo#NNN         (cross-repo, dots allowed; ditto)
+    //  10: issue number from owner/repo#NNN  (cross-repo; ditto)
+    //
+    // Refactor pass (Task 11 Refactor): mirrors `extract_closing_issue_reference`'s
+    // own Task 11.1 refactor — the full-GitHub-URL and owner/repo#NNN branches
+    // are now BOTH classified by calling the shared `parse_cross_project_shape`
+    // helper on group 2's whole matched text, instead of reconstructing from
+    // their own dedicated subgroup triples (groups 5-7 and 8-10
+    // respectively). This closes the gap Task 11.1's own quality checklist
+    // ("confirm no duplicate parsing logic exists between the
+    // issue-metadata-propagation path and the new `WorkItemReference.cross_project`
+    // path") flagged but left unaddressed for this function specifically —
+    // see the Refactor pass notes in `.llm/findings/multiple-issue-trackers.md`.
+    // Groups 5-10 remain part of the compiled pattern (the regex itself is
+    // unchanged) but are intentionally no longer read here. Pure internal
+    // refactor: observable behaviour is unchanged — see `check_tests.rs`'s
+    // `extract_any_issue_reference` test block for the behavioural contract
+    // this refactor must not break.
     let regex = any_issue_regex();
 
     for cap in regex.captures_iter(body) {
@@ -1804,25 +1825,21 @@ pub fn extract_any_issue_reference(body: &str) -> Option<IssueReference> {
             }
         }
 
-        // https://github.com/owner/repo/issues/NNN
-        if let (Some(owner), Some(repo), Some(n)) = (cap.get(5), cap.get(6), cap.get(7)) {
-            if let Ok(issue_number) = n.as_str().parse::<u64>() {
-                return Some(IssueReference::CrossRepo {
-                    owner: owner.as_str().to_string(),
-                    repo: repo.as_str().to_string(),
-                    issue_number,
-                });
-            }
-        }
-
-        // owner/repo#NNN
-        if let (Some(owner), Some(repo), Some(n)) = (cap.get(8), cap.get(9), cap.get(10)) {
-            if let Ok(issue_number) = n.as_str().parse::<u64>() {
-                return Some(IssueReference::CrossRepo {
-                    owner: owner.as_str().to_string(),
-                    repo: repo.as_str().to_string(),
-                    issue_number,
-                });
+        // Full GitHub URL or owner/repo#NNN — both cross-repo shapes,
+        // classified via the shared helper on the whole matched reference
+        // text (group 2).
+        if let Some(full_text) = cap.get(2) {
+            let (hint, bare_key) = parse_cross_project_shape(full_text.as_str());
+            if let Some(hint) = hint {
+                if let (Ok(issue_number), Some((owner, repo))) =
+                    (bare_key.parse::<u64>(), hint.project.split_once('/'))
+                {
+                    return Some(IssueReference::CrossRepo {
+                        owner: owner.to_string(),
+                        repo: repo.to_string(),
+                        issue_number,
+                    });
+                }
             }
         }
     }
