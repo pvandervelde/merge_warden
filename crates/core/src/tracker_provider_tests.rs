@@ -488,6 +488,231 @@ fn test_cap_work_item_references_handles_empty_input_without_panicking() {
 }
 
 // ---------------------------------------------------------------------------
+// `tracker_identity` — cache-key correctness (QA audit, Task 10 high-value
+// area 5). `tracker_identity` itself is never exercised directly by
+// `check_tests.rs` (which only observes it indirectly through
+// `WORK_ITEM_RESOLUTION_CACHE` behaviour for `TrackerConfig::GitHub`); these
+// tests pin down its exact string shape for every `TrackerConfig` variant,
+// in particular that a profile's `base_url` is embedded for every
+// self-hostable kind -- the documented promise ("an operator's `base_url`
+// edit invalidates stale entries") is otherwise unverified for every
+// non-GitHub variant.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_tracker_identity_github_bare_uses_caller_supplied_repo_coordinates() {
+    let identity = tracker_identity(&TrackerConfig::GitHub, &no_profiles(), "acme", "widgets");
+
+    assert_eq!(identity, "github:acme/widgets");
+}
+
+#[test]
+fn test_tracker_identity_github_bare_distinguishes_different_repos() {
+    let a = tracker_identity(&TrackerConfig::GitHub, &no_profiles(), "acme", "widgets");
+    let b = tracker_identity(&TrackerConfig::GitHub, &no_profiles(), "acme", "gadgets");
+
+    assert_ne!(
+        a, b,
+        "two different repositories must never collide under a bare GitHub selection"
+    );
+}
+
+#[test]
+fn test_tracker_identity_github_repository_ignores_caller_supplied_coordinates() {
+    // `TrackerConfig::GitHubRepository` carries its OWN owner/repo -- the
+    // caller-supplied `repo_owner`/`repo_name` (belonging to the PR's own
+    // repository) must be ignored entirely.
+    let config = TrackerConfig::GitHubRepository {
+        owner: "upstream-owner".to_string(),
+        repo: "upstream-repo".to_string(),
+    };
+
+    let identity = tracker_identity(&config, &no_profiles(), "fork-owner", "fork-repo");
+
+    assert_eq!(identity, "github:upstream-owner/upstream-repo");
+}
+
+#[test]
+fn test_tracker_identity_azure_devops_embeds_profile_base_url_and_scoping() {
+    let mut profiles = no_profiles();
+    profiles.insert(
+        "ado_main".to_string(),
+        TrackerProfile::AzureDevOps {
+            base_url: "https://dev.azure.com/acme".to_string(),
+            auth_token_env: "ADO_TOKEN".to_string(),
+        },
+    );
+    let config = TrackerConfig::AzureDevOps {
+        profile: "ado_main".to_string(),
+        organization: "acme-org".to_string(),
+        project: "Widgets".to_string(),
+    };
+
+    let identity = tracker_identity(&config, &profiles, "owner", "repo");
+
+    assert_eq!(
+        identity,
+        "azure_devops:ado_main:https://dev.azure.com/acme:acme-org/Widgets"
+    );
+}
+
+#[test]
+fn test_tracker_identity_azure_devops_different_base_url_changes_identity() {
+    // Pins down the documented cache-invalidation promise: editing a
+    // profile's `base_url` (Azure DevOps Server migration, tenant change,
+    // etc.) must change the identity string so stale cache entries are never
+    // reused against the new endpoint.
+    let config = TrackerConfig::AzureDevOps {
+        profile: "ado_main".to_string(),
+        organization: "acme-org".to_string(),
+        project: "Widgets".to_string(),
+    };
+    let mut profiles_v1 = no_profiles();
+    profiles_v1.insert(
+        "ado_main".to_string(),
+        TrackerProfile::AzureDevOps {
+            base_url: "https://dev.azure.com/acme".to_string(),
+            auth_token_env: "ADO_TOKEN".to_string(),
+        },
+    );
+    let mut profiles_v2 = no_profiles();
+    profiles_v2.insert(
+        "ado_main".to_string(),
+        TrackerProfile::AzureDevOps {
+            base_url: "https://ado.acme.internal".to_string(),
+            auth_token_env: "ADO_TOKEN".to_string(),
+        },
+    );
+
+    let identity_v1 = tracker_identity(&config, &profiles_v1, "owner", "repo");
+    let identity_v2 = tracker_identity(&config, &profiles_v2, "owner", "repo");
+
+    assert_ne!(
+        identity_v1, identity_v2,
+        "a base_url edit on the same named profile must invalidate the old cache key"
+    );
+}
+
+#[test]
+fn test_tracker_identity_jira_embeds_profile_base_url_and_project_key() {
+    let mut profiles = no_profiles();
+    profiles.insert(
+        "jira_main".to_string(),
+        TrackerProfile::Jira {
+            base_url: "https://acme.atlassian.net".to_string(),
+            auth_token_env: "JIRA_TOKEN".to_string(),
+        },
+    );
+    let config = TrackerConfig::Jira {
+        profile: "jira_main".to_string(),
+        project_key: "PROJ".to_string(),
+    };
+
+    let identity = tracker_identity(&config, &profiles, "owner", "repo");
+
+    assert_eq!(identity, "jira:jira_main:https://acme.atlassian.net:PROJ");
+}
+
+#[test]
+fn test_tracker_identity_gitlab_embeds_profile_base_url_and_project_path() {
+    let mut profiles = no_profiles();
+    profiles.insert(
+        "gitlab_main".to_string(),
+        TrackerProfile::GitLab {
+            base_url: "https://gitlab.acme.internal".to_string(),
+            auth_token_env: "GITLAB_TOKEN".to_string(),
+        },
+    );
+    let config = TrackerConfig::GitLab {
+        profile: "gitlab_main".to_string(),
+        project_path: "acme/widgets".to_string(),
+    };
+
+    let identity = tracker_identity(&config, &profiles, "owner", "repo");
+
+    assert_eq!(
+        identity,
+        "gitlab:gitlab_main:https://gitlab.acme.internal:acme/widgets"
+    );
+}
+
+#[test]
+fn test_tracker_identity_linear_has_no_base_url_component() {
+    // Linear has no `base_url` field at all (single fixed cloud endpoint,
+    // per `TrackerProfile::Linear`'s own doc comment) -- the identity must
+    // still be well-formed and distinguishable by team_key alone.
+    let mut profiles = no_profiles();
+    profiles.insert(
+        "linear_main".to_string(),
+        TrackerProfile::Linear {
+            auth_token_env: "LINEAR_TOKEN".to_string(),
+        },
+    );
+    let config = TrackerConfig::Linear {
+        profile: "linear_main".to_string(),
+        team_key: "ENG".to_string(),
+    };
+
+    let identity = tracker_identity(&config, &profiles, "owner", "repo");
+
+    assert_eq!(identity, "linear:linear_main:ENG");
+}
+
+#[test]
+fn test_tracker_identity_jira_and_azure_devops_never_collide_on_identical_scoping_text() {
+    // Two different tracker kinds configured with coincidentally identical
+    // profile name / base_url / scoping-identifier text must never collide
+    // -- the kind prefix (`jira:` vs `azure_devops:`) is load-bearing.
+    let mut profiles = no_profiles();
+    profiles.insert(
+        "shared_name".to_string(),
+        TrackerProfile::Jira {
+            base_url: "https://shared.example.com".to_string(),
+            auth_token_env: "TOKEN".to_string(),
+        },
+    );
+    let jira_config = TrackerConfig::Jira {
+        profile: "shared_name".to_string(),
+        project_key: "X".to_string(),
+    };
+    let jira_identity = tracker_identity(&jira_config, &profiles, "owner", "repo");
+
+    let mut profiles2 = no_profiles();
+    profiles2.insert(
+        "shared_name".to_string(),
+        TrackerProfile::AzureDevOps {
+            base_url: "https://shared.example.com".to_string(),
+            auth_token_env: "TOKEN".to_string(),
+        },
+    );
+    // Reuse "X" split across organization/project so the scoping text after
+    // the base_url renders identically to the Jira case's "X".
+    let ado_config = TrackerConfig::AzureDevOps {
+        profile: "shared_name".to_string(),
+        organization: "".to_string(),
+        project: "X".to_string(),
+    };
+    let ado_identity = tracker_identity(&ado_config, &profiles2, "owner", "repo");
+
+    assert_ne!(jira_identity, ado_identity);
+}
+
+#[test]
+fn test_tracker_identity_missing_profile_defensively_renders_empty_base_url() {
+    // `profile_base_url` defensively returns an empty string for an unknown
+    // profile name (validated out long before `tracker_identity` would
+    // realistically be called with it) rather than panicking.
+    let config = TrackerConfig::Jira {
+        profile: "does_not_exist".to_string(),
+        project_key: "PROJ".to_string(),
+    };
+
+    let identity = tracker_identity(&config, &no_profiles(), "owner", "repo");
+
+    assert_eq!(identity, "jira:does_not_exist::PROJ");
+}
+
+// ---------------------------------------------------------------------------
 // Tier 3: property-based tests
 // ---------------------------------------------------------------------------
 

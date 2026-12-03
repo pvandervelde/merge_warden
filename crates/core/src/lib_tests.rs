@@ -516,6 +516,12 @@ struct MockGitProvider {
     labels: Arc<Mutex<Vec<Label>>>,
     comments: Arc<Mutex<Vec<Comment>>>,
     check_status_updates: Arc<Mutex<Vec<CheckStatusUpdate>>>,
+    /// Number of times `delete_comment` has been invoked. Used to
+    /// distinguish a true no-op (identical comment body, nothing deleted or
+    /// reposted) from a delete-then-repost that happens to land on the same
+    /// final body/count -- see
+    /// `test_work_item_outcome_comment_true_no_op_never_deletes_when_unchanged`.
+    delete_comment_calls: Arc<Mutex<usize>>,
 }
 
 impl MockGitProvider {
@@ -525,7 +531,12 @@ impl MockGitProvider {
             labels: Arc::new(Mutex::new(Vec::new())),
             comments: Arc::new(Mutex::new(Vec::new())),
             check_status_updates: Arc::new(Mutex::new(Vec::new())),
+            delete_comment_calls: Arc::new(Mutex::new(0)),
         }
+    }
+
+    fn get_delete_comment_calls(&self) -> usize {
+        *self.delete_comment_calls.lock().unwrap()
     }
 
     fn set_pull_request(&self, pr: PullRequest) {
@@ -590,6 +601,7 @@ impl PullRequestProvider for MockGitProvider {
         _repo_name: &str,
         comment_id: u64,
     ) -> Result<(), Error> {
+        *self.delete_comment_calls.lock().unwrap() += 1;
         let mut comments = self.comments.lock().unwrap();
         comments.retain(|c| c.id != comment_id);
         Ok(())
@@ -6948,5 +6960,45 @@ async fn test_work_item_outcome_comment_is_idempotent_across_repeated_calls() {
         "an identical NotFound outcome posted twice must reuse the existing \
          comment (delete-then-repost reconciliation is a no-op when the \
          body is unchanged), never duplicate it"
+    );
+}
+
+#[tokio::test]
+async fn test_work_item_outcome_comment_true_no_op_never_deletes_when_unchanged() {
+    // Mutation-kill test for a survivor found by the Task 10 QA audit: a
+    // mutant flipping `existing_work_item_comments[0].1 == comment` to `!=`
+    // inverts `already_up_to_date`, so an UNCHANGED comment is deleted and
+    // reposted instead of being left alone. The prior idempotency test only
+    // asserts the final comment COUNT, which stays 1 either way (delete
+    // then repost also nets out to one comment) -- it cannot distinguish a
+    // true no-op from a delete-then-repost that happens to land on the same
+    // body. This test asserts `delete_comment` is never invoked at all when
+    // the second call's rendered body is identical to the first's.
+    let provider = MockGitProvider::new();
+    let warden = MergeWarden::new(provider);
+    let pr = work_item_pr_fixture();
+    let validation_result = WorkItemValidationResult {
+        validation: ValidationResult::invalid(),
+        outcome: Some(WorkItemOutcome::NotFound),
+    };
+
+    warden
+        .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
+        .await;
+    assert_eq!(
+        warden.provider.get_delete_comment_calls(),
+        0,
+        "the first call posts a brand-new comment; nothing exists yet to delete"
+    );
+
+    warden
+        .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
+        .await;
+    assert_eq!(
+        warden.provider.get_delete_comment_calls(),
+        0,
+        "a second call with an IDENTICAL rendered body must be a true no-op \
+         -- delete_comment must never be invoked, not merely net out to the \
+         same final comment count"
     );
 }
