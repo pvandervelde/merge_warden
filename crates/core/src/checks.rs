@@ -1054,22 +1054,32 @@ impl WorkItemValidationResult {
 /// Security/Architecture review before `verify_exists` is relied upon
 /// against a non-GitHub tracker in production.
 ///
-/// Every reference built here has `cross_project: None` — Task 10 does not
-/// parse `owner/repo#N` into a [`crate::issue_tracking::CrossProjectHint`]
-/// (Task 11's job).
+/// Task 11.2: every matched reference's text is additionally run through
+/// [`parse_cross_project_shape`], which classifies an `owner/repo#N` or full
+/// GitHub issue URL shape and splits it into a [`CrossProjectHint`] plus the
+/// bare issue-number key — populating [`WorkItemReference::cross_project`]
+/// instead of always leaving it `None`.
+///
+/// Deduplication happens on the **raw matched text** (group 2, or group 0
+/// for a group-less custom pattern) — never on the derived bare key. Two
+/// distinct matches can coincidentally share a bare key (`"#42"` and
+/// `"owner/repo#42"` both derive bare key `"42"`) while remaining genuinely
+/// different references; deduping post-derivation would incorrectly
+/// collapse them.
 fn extract_work_item_references(regex: &Regex, body: &str) -> Vec<WorkItemReference> {
     let mut seen = HashSet::new();
     let mut refs = Vec::new();
     for caps in regex.captures_iter(body) {
-        let key = caps
+        let matched_text = caps
             .get(2)
             .or_else(|| caps.get(0))
-            .map(|m| m.as_str().to_string())
+            .map(|m| m.as_str())
             .unwrap_or_default();
-        if seen.insert(key.clone()) {
+        if seen.insert(matched_text.to_string()) {
+            let (cross_project, bare_key) = parse_cross_project_shape(matched_text);
             refs.push(WorkItemReference {
-                key,
-                cross_project: None,
+                key: bare_key.to_string(),
+                cross_project,
             });
         }
     }
