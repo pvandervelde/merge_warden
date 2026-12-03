@@ -9,16 +9,16 @@ use proptest::prelude::*;
 use crate::{
     checks::{
         check_pr_title, check_work_item_reference, diagnose_pr_title, extract_any_issue_reference,
-        extract_closing_issue_reference, IssueReference, TitleDiagnosis, TitleIssue,
-        TitleValidationResult, WorkItemOutcome,
+        extract_closing_issue_reference, extract_work_item_references, parse_cross_project_shape,
+        IssueReference, TitleDiagnosis, TitleIssue, TitleValidationResult, WorkItemOutcome,
     },
     config::{
         BypassRule, CurrentPullRequestValidationConfiguration, CONVENTIONAL_COMMIT_REGEX,
         WORK_ITEM_REGEX,
     },
     issue_tracking::{
-        IssueTrackerError, IssueTrackerProvider, TrackerConfig, TrackerKind, TrackerProfile,
-        WorkItemReference, WorkItemResolution, WorkItemState,
+        CrossProjectHint, IssueTrackerError, IssueTrackerProvider, TrackerConfig, TrackerKind,
+        TrackerProfile, WorkItemReference, WorkItemResolution, WorkItemState,
     },
     validation_result::{BypassInfo, BypassRuleType, ValidationResult},
 };
@@ -3702,5 +3702,337 @@ proptest! {
         });
 
         prop_assert_eq!(calls, n.min(MAX_WORK_ITEM_REFERENCES_PER_EVENT));
+    }
+}
+
+// ============================================================================
+// Task 11 — Cross-Project Reference Resolution Precedence
+// (ADR-007 decision point 4: cross-project precedence is unconditional,
+// never configurable; docs/spec/interfaces/issue-tracker.md §5)
+//
+// `extract_work_item_references`'s KNOWN GAP (pre-Task-11): it took group 2
+// of the match VERBATIM as `key` for every one of `WORK_ITEM_REGEX`'s four
+// alternatives, and `cross_project` was ALWAYS `None` -- never populated,
+// even for an `owner/repo#N`- or full-URL-shaped reference. A
+// `GitHubAdapter` fed `key: "owner/repo#42"` would try to look up a GitHub
+// issue literally numbered `"owner/repo#42"` rather than issue `42` in
+// `owner/repo`.
+//
+// The Tier 1/2 tests below call `extract_work_item_references` directly and
+// are written against the FIXED contract (Task 11.2) -- they are expected
+// to fail (RED) until `extract_work_item_references` is wired to call
+// `parse_cross_project_shape` on its own matched group-2 text.
+// `parse_cross_project_shape` itself (Task 11.1) already exists and is
+// already exercised indirectly by this file's pre-existing
+// `extract_closing_issue_reference` tests (left byte-for-byte unmodified
+// by that refactor) plus the direct Tier 3 property tests below.
+// ============================================================================
+
+/// Compiles `WORK_ITEM_REGEX` through the SAME process-wide
+/// `CompiledPatternCache` that `check_work_item_reference` itself consults
+/// — deliberately not an independent `Regex::new` call, so these
+/// extraction-level tests exercise the identical compiled pattern
+/// production code uses.
+fn work_item_regex() -> std::sync::Arc<regex::Regex> {
+    crate::config::COMPILED_PATTERN_CACHE
+        .get_or_compile(WORK_ITEM_REGEX)
+        .expect("WORK_ITEM_REGEX must compile")
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 (specification) — extraction correctness for each of
+// WORK_ITEM_REGEX's 4 reference-shape alternatives
+// ---------------------------------------------------------------------------
+
+#[test]
+fn extract_work_item_references_hash_number_shape_has_no_cross_project() {
+    let regex = work_item_regex();
+    let refs = extract_work_item_references(&regex, "fixes #42");
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "#42".to_string(),
+            cross_project: None,
+        }],
+        "a plain #NNN reference must keep the verbatim matched text as the \
+         key and carry no cross-project hint, got: {:?}",
+        refs
+    );
+}
+
+#[test]
+fn extract_work_item_references_gh_prefixed_shape_has_no_cross_project() {
+    let regex = work_item_regex();
+    let refs = extract_work_item_references(&regex, "closes GH-77");
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "GH-77".to_string(),
+            cross_project: None,
+        }],
+        "a GH-NNN reference must keep the verbatim matched text as the key \
+         and carry no cross-project hint, got: {:?}",
+        refs
+    );
+}
+
+#[test]
+fn extract_work_item_references_full_github_url_shape_extracts_bare_key_and_cross_project() {
+    let regex = work_item_regex();
+    let refs = extract_work_item_references(
+        &regex,
+        "fixes https://github.com/other-org/other-repo/issues/99",
+    );
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "99".to_string(),
+            cross_project: Some(CrossProjectHint {
+                project: "other-org/other-repo".to_string(),
+            }),
+        }],
+        "a full GitHub issue URL must extract the bare issue number as the \
+         key and populate cross_project with the owner/repo portion, \
+         got: {:?}",
+        refs
+    );
+}
+
+#[test]
+fn extract_work_item_references_owner_repo_hash_shape_extracts_bare_key_and_cross_project() {
+    let regex = work_item_regex();
+    let refs = extract_work_item_references(&regex, "closes other-org/other-repo#42");
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "42".to_string(),
+            cross_project: Some(CrossProjectHint {
+                project: "other-org/other-repo".to_string(),
+            }),
+        }],
+        "an owner/repo#NNN reference must extract the bare issue number as \
+         the key and populate cross_project with the owner/repo portion, \
+         got: {:?}",
+        refs
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 (adversarial) — boundary/regression guards a naive or partial fix
+// could miss (stub-killing: a hardcoded `project: "owner/repo"` or a fix
+// that dedups on the post-strip bare key rather than the original matched
+// text would fail at least one of these)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn extract_work_item_references_full_github_url_shape_is_case_insensitive_on_scheme_and_host() {
+    // WORK_ITEM_REGEX matches the whole pattern case-insensitively ((?i)),
+    // including the `https://github.com/`/`/issues/` literals -- the fix
+    // must not silently narrow acceptance to lowercase-only URLs.
+    let regex = work_item_regex();
+    let refs = extract_work_item_references(
+        &regex,
+        "FIXES HTTPS://GITHUB.COM/Other-Org/Other-Repo/ISSUES/99",
+    );
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "99".to_string(),
+            cross_project: Some(CrossProjectHint {
+                project: "Other-Org/Other-Repo".to_string(),
+            }),
+        }],
+        "a case-varied full GitHub issue URL must still be recognised as \
+         cross-project, with owner/repo case preserved verbatim, got: {:?}",
+        refs
+    );
+}
+
+#[test]
+fn extract_work_item_references_mixed_same_repo_and_cross_repo_same_numeral_do_not_collide() {
+    // A same-repo "#42" and a cross-repo "other-org/other-repo#42" both
+    // carry the numeral 42, but after stripping the owner/repo prefix they
+    // would BOTH derive the bare key "42" -- deduplication must happen on
+    // the ORIGINAL matched text, never on the post-strip bare key, or these
+    // two semantically distinct references would collapse into one.
+    let regex = work_item_regex();
+    let refs = extract_work_item_references(&regex, "fixes #42, closes other-org/other-repo#42");
+
+    assert_eq!(
+        refs.len(),
+        2,
+        "a same-repo #42 and a cross-repo other-org/other-repo#42 must \
+         remain two DISTINCT extracted references, got: {:?}",
+        refs
+    );
+    assert!(
+        refs.contains(&WorkItemReference {
+            key: "#42".to_string(),
+            cross_project: None,
+        }),
+        "the same-repo reference must survive untouched, got: {:?}",
+        refs
+    );
+    assert!(
+        refs.contains(&WorkItemReference {
+            key: "42".to_string(),
+            cross_project: Some(CrossProjectHint {
+                project: "other-org/other-repo".to_string(),
+            }),
+        }),
+        "the cross-repo reference must be extracted with its hint, got: {:?}",
+        refs
+    );
+}
+
+#[test]
+fn extract_work_item_references_duplicate_cross_project_reference_text_dedups_to_one() {
+    let regex = work_item_regex();
+    let refs = extract_work_item_references(
+        &regex,
+        "fixes other-org/other-repo#42. Also closes other-org/other-repo#42 again.",
+    );
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "42".to_string(),
+            cross_project: Some(CrossProjectHint {
+                project: "other-org/other-repo".to_string(),
+            }),
+        }],
+        "an identical cross-project reference text appearing twice must \
+         still dedup to exactly one extracted WorkItemReference, got: {:?}",
+        refs
+    );
+}
+
+#[test]
+fn extract_work_item_references_group_less_custom_pattern_still_has_no_cross_project() {
+    // Regression guard for the group-less fallback path (group 0): a
+    // custom operator pattern with no capture groups must still report
+    // cross_project: None and use the whole match verbatim. Unlike the
+    // tests above, this one already passes against the pre-fix
+    // implementation too -- it guards against a future regression, not
+    // the current gap.
+    let regex = crate::config::COMPILED_PATTERN_CACHE
+        .get_or_compile(r"(?i)PROJ-\d+")
+        .expect("pattern must compile");
+    let refs = extract_work_item_references(&regex, "See PROJ-42 for details");
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "PROJ-42".to_string(),
+            cross_project: None,
+        }],
+        "a group-less custom pattern must fall back to the whole match as \
+         the key, with no cross-project hint, got: {:?}",
+        refs
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tier 3 (property-based) — invariants over `parse_cross_project_shape`,
+// the shared helper underlying both `extract_closing_issue_reference`
+// (already shipped) and `extract_work_item_references` (Task 11.2's fix)
+// ---------------------------------------------------------------------------
+
+proptest! {
+    /// Never panics, for any input whatsoever (including non-ASCII text and
+    /// strings that happen to contain stray `#`/`/` characters in odd
+    /// positions) -- the only property that genuinely must hold
+    /// unconditionally for a function consuming attacker/operator-influenced
+    /// PR body text.
+    #[test]
+    fn prop_parse_cross_project_shape_never_panics(text in ".*") {
+        let _ = parse_cross_project_shape(&text);
+    }
+
+    /// Any text containing no `#` at all can never classify as a
+    /// cross-project shape (both recognised shapes require a `#` --
+    /// `owner/repo#N` directly, and the full-URL shape only via its
+    /// `/issues/{n}` suffix, which also requires digits reachable only
+    /// through the URL branch, itself unreachable without the literal
+    /// `https://github.com/` prefix). Restricting the alphabet keeps this
+    /// property from being swamped by the (irrelevant, covered separately)
+    /// full-GitHub-URL shape.
+    #[test]
+    fn prop_no_hash_character_never_produces_a_cross_project_hint(
+        text in "[a-zA-Z0-9_./-]{0,40}"
+    ) {
+        prop_assume!(!text.contains('#'));
+        let (hint, bare_key) = parse_cross_project_shape(&text);
+        prop_assert_eq!(hint, None);
+        prop_assert_eq!(bare_key, text.as_str());
+    }
+
+    /// Whenever a `#`-containing token does NOT have a `/` before the first
+    /// `#` (i.e. it cannot possibly be `owner/repo#N`-shaped, and is too
+    /// short/different to be the full-URL shape either, which this
+    /// restricted alphabet excludes by construction since it has no `:`),
+    /// no cross-project hint is ever produced -- covers `#N`, `GH-N`, and
+    /// any bare `#`-suffixed token with no slash.
+    #[test]
+    fn prop_hash_without_preceding_slash_never_produces_a_cross_project_hint(
+        before in "[a-zA-Z0-9_-]{0,20}",
+        digits in "[0-9]{1,10}"
+    ) {
+        let text = format!("{before}#{digits}");
+        let (hint, bare_key) = parse_cross_project_shape(&text);
+        prop_assert_eq!(hint, None);
+        prop_assert_eq!(bare_key, text.as_str());
+    }
+
+    /// Whenever `owner/repo#N`-shaped text IS recognised (both `owner` and
+    /// `repo` restricted to a non-empty, slash-free alphabet, `N` one or
+    /// more digits), the returned hint's `project` is always exactly
+    /// `"owner/repo"` and the returned bare key is always exactly `"N"` --
+    /// the shape is never misclassified, truncated, or rearranged.
+    #[test]
+    fn prop_owner_repo_hash_shape_always_round_trips_exactly(
+        owner in "[a-zA-Z0-9_-]{1,15}",
+        repo in "[a-zA-Z0-9_-]{1,15}",
+        digits in "[0-9]{1,10}"
+    ) {
+        let text = format!("{owner}/{repo}#{digits}");
+        let (hint, bare_key) = parse_cross_project_shape(&text);
+
+        prop_assert_eq!(
+            hint,
+            Some(CrossProjectHint {
+                project: format!("{owner}/{repo}"),
+            })
+        );
+        prop_assert_eq!(bare_key, digits.as_str());
+    }
+
+    /// Whenever a hint IS produced (for any input whatsoever, not just the
+    /// constructed-to-match generators above), its invariants always hold:
+    /// `project` contains exactly one `/` separating two non-empty
+    /// segments, and the paired bare key is non-empty and all-ASCII-digit.
+    /// This is the cross-cutting invariant `GitHubAdapter::split_owner_repo`
+    /// and `reference.key.parse::<u64>()` both depend on downstream.
+    #[test]
+    fn prop_any_produced_hint_satisfies_the_owner_repo_and_digit_key_invariant(text in ".{0,80}") {
+        let (hint, bare_key) = parse_cross_project_shape(&text);
+        if let Some(hint) = hint {
+            let slash_count = hint.project.matches('/').count();
+            prop_assert_eq!(slash_count, 1, "project {:?} must contain exactly one '/'", hint.project);
+            let (owner, repo) = hint.project.split_once('/').unwrap();
+            prop_assert!(!owner.is_empty(), "owner segment must be non-empty in {:?}", hint.project);
+            prop_assert!(!repo.is_empty(), "repo segment must be non-empty in {:?}", hint.project);
+            prop_assert!(!bare_key.is_empty(), "bare key must be non-empty whenever a hint is produced");
+            prop_assert!(
+                bare_key.chars().all(|c| c.is_ascii_digit()),
+                "bare key {:?} must be all ASCII digits whenever a hint is produced",
+                bare_key
+            );
+        }
     }
 }

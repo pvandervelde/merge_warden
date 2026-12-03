@@ -6589,10 +6589,17 @@ async fn test_process_pull_request_both_patterns_broken_both_checks_fail_indepen
 /// used in `check_tests.rs`'s `ScriptedTrackerProvider` -- deliberately not
 /// shared across files (same precedent as `tracker_provider_tests.rs`'s own
 /// `CountingProvider`).
+///
+/// `NotFound` (added for Task 11.4) is used to simulate an unreachable
+/// cross-project target (a repository the installation cannot see 404s the
+/// same way a non-existent issue does, per `GitHubAdapter::resolve`'s own
+/// doc comment) -- this must map to `Ok(WorkItemResolution::NotFound)`, the
+/// same `Ok` path a merely-nonexistent issue takes, never an `Err`.
 #[derive(Clone)]
 enum E2eScriptedOutcome {
     Open,
     Closed,
+    NotFound,
 }
 
 impl E2eScriptedOutcome {
@@ -6608,6 +6615,7 @@ impl E2eScriptedOutcome {
             E2eScriptedOutcome::Closed => Ok(WorkItemResolution::Found {
                 state: WorkItemState::Closed,
             }),
+            E2eScriptedOutcome::NotFound => Ok(WorkItemResolution::NotFound),
         }
     }
 }
@@ -6617,9 +6625,15 @@ impl E2eScriptedOutcome {
 /// `MergeWarden::with_github_tracker_provider` takes ownership (`Box<dyn
 /// IssueTrackerProvider>`), so [`Self::calls_handle`] must be called BEFORE
 /// boxing, to retain an externally-observable handle on the call log.
+///
+/// `full_calls` (added for Task 11.4) records the COMPLETE
+/// `WorkItemReference` passed to each `resolve()` call, not just its `key`
+/// -- needed to prove `cross_project` actually reaches this boundary
+/// populated, which `calls`/`calls_handle` alone cannot show.
 struct EndToEndTrackerProvider {
     outcome: E2eScriptedOutcome,
     calls: Arc<Mutex<Vec<String>>>,
+    full_calls: Arc<Mutex<Vec<crate::issue_tracking::WorkItemReference>>>,
 }
 
 impl EndToEndTrackerProvider {
@@ -6627,6 +6641,7 @@ impl EndToEndTrackerProvider {
         Self {
             outcome,
             calls: Arc::new(Mutex::new(Vec::new())),
+            full_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -6634,6 +6649,13 @@ impl EndToEndTrackerProvider {
     /// provider is boxed and handed to `with_github_tracker_provider`.
     fn calls_handle(&self) -> Arc<Mutex<Vec<String>>> {
         self.calls.clone()
+    }
+
+    /// Clones the shared full-reference call-log handle (Task 11.4). Must
+    /// be called before this provider is boxed and handed to
+    /// `with_github_tracker_provider`.
+    fn full_calls_handle(&self) -> Arc<Mutex<Vec<crate::issue_tracking::WorkItemReference>>> {
+        self.full_calls.clone()
     }
 }
 
@@ -6645,6 +6667,7 @@ impl crate::issue_tracking::IssueTrackerProvider for EndToEndTrackerProvider {
     ) -> Result<crate::issue_tracking::WorkItemResolution, crate::issue_tracking::IssueTrackerError>
     {
         self.calls.lock().unwrap().push(reference.key.clone());
+        self.full_calls.lock().unwrap().push(reference.clone());
         self.outcome.clone().into_result()
     }
 
@@ -6792,6 +6815,212 @@ async fn test_process_pull_request_verify_exists_false_default_never_reaches_inj
         0,
         "verify_exists=false must never reach the injected tracker provider, \
          even through the full process_pull_request pipeline"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 11.4 — cross-project reference resolution precedence, end to end
+// through `process_pull_request` -> `check_work_item_reference` ->
+// `extract_work_item_references` -> `resolve_and_aggregate_references` ->
+// the injected tracker provider's `resolve()`.
+//
+// Task 11's KNOWN GAP (pre-fix): `extract_work_item_references` always
+// built `WorkItemReference { cross_project: None, .. }`, taking the
+// matched text VERBATIM as `key` even for an `owner/repo#N`- or
+// full-URL-shaped reference. These tests are written against the FIXED
+// contract (Task 11.2) and are expected to fail (RED) until that fix lands
+// -- the `cross_project` precedence rule ITSELF (an explicit hint always
+// overriding a configured `GitHubRepository` target) is already
+// implemented and unit-tested inside `GitHubAdapter::resolve` (Task 7);
+// what these tests newly prove is that a REAL, populated `cross_project`
+// value actually reaches that boundary through the full extraction +
+// dispatch pipeline, which was impossible to observe before this fix
+// (every reference reaching a provider always carried `cross_project:
+// None`, regardless of what the PR body said).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_true_explicit_cross_project_reference_overrides_configured_github_repository_target(
+) {
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("fixes other-org/other-repo#9004".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::Open);
+    let tracker_calls = fake_tracker.calls_handle();
+    let full_calls = fake_tracker.full_calls_handle();
+
+    // The configured tracker target is a DIFFERENT repository than the one
+    // named explicitly in the PR body -- ADR-007 decision point 4's
+    // "unconditional, never configurable" precedence means the explicit
+    // `other-org/other-repo` reference must win, not this configured
+    // target.
+    let config = CurrentPullRequestValidationConfiguration {
+        verify_exists: true,
+        tracker: crate::issue_tracking::TrackerConfig::GitHubRepository {
+            owner: "configured-org".to_string(),
+            repo: "configured-repo".to_string(),
+        },
+        work_item_reference_pattern: WORK_ITEM_REGEX.to_string(),
+        ..Default::default()
+    };
+    let warden = MergeWarden::with_config(provider, config)
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert!(
+        result.work_item_referenced,
+        "the scripted Open outcome must pass the check end to end"
+    );
+    assert_eq!(
+        tracker_calls.lock().unwrap().as_slice(),
+        ["9004".to_string()].as_slice(),
+        "the extracted key reaching resolve() must be the BARE issue \
+         number, not the verbatim 'other-org/other-repo#9004' matched text"
+    );
+    assert_eq!(
+        full_calls.lock().unwrap().as_slice(),
+        [crate::issue_tracking::WorkItemReference {
+            key: "9004".to_string(),
+            cross_project: Some(crate::issue_tracking::CrossProjectHint {
+                project: "other-org/other-repo".to_string(),
+            }),
+        }]
+        .as_slice(),
+        "the reference reaching resolve() must carry cross_project: \
+         Some(\"other-org/other-repo\") -- an explicit reference in the PR \
+         body, regardless of the configured GitHubRepository target"
+    );
+}
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_true_github_repository_target_used_when_no_explicit_cross_project_present(
+) {
+    // Companion to the override test above: when the PR body carries NO
+    // explicit cross-project prefix at all, the extracted reference must
+    // carry `cross_project: None` -- letting whichever target the adapter
+    // was constructed with (the configured `GitHubRepository` override, in
+    // production) apply by default. This re-confirms, at the
+    // extraction+pipeline level, the "GitHubRepository target used when
+    // text carries no explicit prefix" behaviour already covered at the
+    // `GitHubAdapter` unit level (Task 7).
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("fixes #9005".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::Open);
+    let full_calls = fake_tracker.full_calls_handle();
+
+    let config = CurrentPullRequestValidationConfiguration {
+        verify_exists: true,
+        tracker: crate::issue_tracking::TrackerConfig::GitHubRepository {
+            owner: "configured-org".to_string(),
+            repo: "configured-repo".to_string(),
+        },
+        work_item_reference_pattern: WORK_ITEM_REGEX.to_string(),
+        ..Default::default()
+    };
+    let warden = MergeWarden::with_config(provider, config)
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert!(result.work_item_referenced);
+    assert_eq!(
+        full_calls.lock().unwrap().as_slice(),
+        [crate::issue_tracking::WorkItemReference {
+            key: "#9005".to_string(),
+            cross_project: None,
+        }]
+        .as_slice(),
+        "a plain #NNN reference must never synthesise a cross_project hint \
+         -- the configured GitHubRepository target applies by default"
+    );
+}
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_true_unreachable_cross_project_reference_resolves_to_not_found_never_err(
+) {
+    // Re-confirmation (Task 11.3c, already covered at the `GitHubAdapter`
+    // unit level, Task 7/9): an unreachable cross-project target resolves
+    // to `Ok(WorkItemResolution::NotFound)`, never `Err`, end to end
+    // through the full pipeline -- this scenario was previously impossible
+    // to exercise meaningfully through `check_work_item_reference`, since
+    // `cross_project` never reached a provider populated before this fix.
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("fixes unreachable-org/unreachable-repo#9006".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::NotFound);
+    let full_calls = fake_tracker.full_calls_handle();
+
+    let config = CurrentPullRequestValidationConfiguration {
+        verify_exists: true,
+        tracker: crate::issue_tracking::TrackerConfig::GitHub,
+        work_item_reference_pattern: WORK_ITEM_REGEX.to_string(),
+        ..Default::default()
+    };
+    let warden = MergeWarden::with_config(provider, config)
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert!(
+        !result.work_item_referenced,
+        "an unreachable cross-project target must fail the check (never \
+         panic, never silently pass)"
+    );
+    assert_eq!(
+        full_calls.lock().unwrap().as_slice(),
+        [crate::issue_tracking::WorkItemReference {
+            key: "9006".to_string(),
+            cross_project: Some(crate::issue_tracking::CrossProjectHint {
+                project: "unreachable-org/unreachable-repo".to_string(),
+            }),
+        }]
+        .as_slice(),
+        "the unreachable cross-project reference must still reach \
+         resolve() correctly populated"
     );
 }
 
