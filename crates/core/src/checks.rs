@@ -1723,6 +1723,20 @@ fn parse_owner_repo_hash_shape(text: &str) -> Option<(Option<CrossProjectHint>, 
 /// non-empty and every byte an ASCII digit. Returns `None` the moment either
 /// check fails — callers propagate that `None` as their own "not this
 /// shape" result via `?`/an `if let`.
+///
+/// # Security (Task 11.0 audit — confused-deputy dot-segment traversal)
+///
+/// Also rejects `owner`/`repo` when either is a WHOLE `.` or `..` segment.
+/// Without this, a PR body such as `"fixes https://github.com/../../issues/5"`
+/// or `"fixes ../..#5"` would produce a non-`None`
+/// `CrossProjectHint { project: "../.." }` that flows unchecked into
+/// `GitHubAdapter::resolve`, where `github_bot_sdk`'s own request-path
+/// construction (`format!` followed by `reqwest::Url::parse`) applies
+/// RFC3986 dot-segment normalisation, redirecting the bot's authenticated
+/// GitHub API request to a different endpoint entirely. Only a WHOLE segment
+/// match is rejected — a literal `.` WITHIN a longer segment (e.g.
+/// `"my.org"`) remains a valid, pre-existing naming convention and must
+/// continue to be accepted.
 fn build_cross_project_hint<'a>(
     owner_repo: &str,
     number_text: &'a str,
@@ -1733,6 +1747,9 @@ fn build_cross_project_hint<'a>(
 
     let (owner, repo) = owner_repo.split_once('/')?;
     if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return None;
+    }
+    if owner == "." || owner == ".." || repo == "." || repo == ".." {
         return None;
     }
 

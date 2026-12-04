@@ -1177,10 +1177,28 @@ proptest! {
     /// `owner/repo` pair it was built from — guards against a
     /// hardcoded-`None` stub and against an implementation that truncates
     /// or mangles either segment.
+    ///
+    /// The generator excludes a bare `.`/`..` whole segment via
+    /// `prop_filter`: this charset (`[a-zA-Z0-9_.-]`) predates the
+    /// dot-segment-traversal fix (mirroring the precedent set in commit
+    /// `c97147e`'s equivalent fix in `crates/core`) and can otherwise
+    /// legitimately generate `owner == "."` / `owner == ".."` (or the
+    /// `repo` equivalent), which `parse_cross_project_reference` now
+    /// correctly rejects as `None` rather than round-tripping — see the
+    /// "Security (Task 11.0 audit...)" doc comment on
+    /// `parse_cross_project_reference` for the confused-deputy
+    /// vulnerability this rejection guards against. A literal `.` WITHIN a
+    /// longer segment (e.g. `"my.org"`) remains a valid, generated case.
     #[test]
     fn test_parse_cross_project_reference_round_trips_for_any_valid_owner_repo_number(
-        owner in "[a-zA-Z0-9_.-]{1,20}",
-        repo in "[a-zA-Z0-9_.-]{1,20}",
+        owner in "[a-zA-Z0-9_.-]{1,20}".prop_filter(
+            "owner segment must not be a bare dot-segment ('.' or '..')",
+            |s| s != "." && s != ".."
+        ),
+        repo in "[a-zA-Z0-9_.-]{1,20}".prop_filter(
+            "repo segment must not be a bare dot-segment ('.' or '..')",
+            |s| s != "." && s != ".."
+        ),
         number in 0u64..=u64::MAX,
     ) {
         let text = format!("{owner}/{repo}#{number}");

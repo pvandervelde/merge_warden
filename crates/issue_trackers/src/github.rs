@@ -216,6 +216,21 @@ impl IssueTrackerProvider for GitHubAdapter {
 /// Returns `None` when `project` does not contain exactly one `/` separating
 /// two non-empty segments — a leading/trailing/missing/duplicated `/`,
 /// however it occurs, is rejected rather than guessed at.
+///
+/// # Security (Task 11.0 audit — confused-deputy dot-segment traversal)
+///
+/// Also rejects `owner`/`repo` when either is a WHOLE `.` or `..` segment
+/// (e.g. `project == "../.."`). This function must not trust its caller:
+/// `CrossProjectHint.project` crosses the `core`/`issue_trackers` crate
+/// boundary as a plain, unvalidated `String`, and this is this adapter's own
+/// last line of defence before the value reaches
+/// `github_bot_sdk::client::issue::IssueOperations::get`, whose internal
+/// `format!` + `reqwest::Url::parse` request-path construction applies
+/// RFC3986 dot-segment normalisation — collapsing `/repos/../../issues/5`
+/// to `/issues/5` and redirecting the bot's authenticated request to a
+/// different API endpoint entirely. Only a WHOLE segment match is rejected —
+/// a literal `.` WITHIN a longer segment (e.g. `"my.org"`) remains a valid,
+/// pre-existing naming convention and must continue to be accepted.
 fn split_owner_repo(project: &str) -> Option<(&str, &str)> {
     let slash_index = project.find('/')?;
     let (owner, rest) = (&project[..slash_index], &project[slash_index + 1..]);
@@ -223,6 +238,9 @@ fn split_owner_repo(project: &str) -> Option<(&str, &str)> {
         return None;
     }
     if owner.is_empty() || rest.is_empty() {
+        return None;
+    }
+    if owner == "." || owner == ".." || rest == "." || rest == ".." {
         return None;
     }
     Some((owner, rest))
@@ -243,6 +261,24 @@ fn split_owner_repo(project: &str) -> Option<(&str, &str)> {
 /// when the issue-number suffix or `#` separator is missing, when either
 /// segment is empty, or when either segment contains a character outside
 /// the permitted charset.
+///
+/// # Security (Task 11.0 audit — confused-deputy dot-segment traversal)
+///
+/// The charset check below (`in_charset`) validates the character SET of
+/// each segment only — every character of `.` and `..` is individually
+/// permitted (`.` is explicitly allowed for dotted repository names such as
+/// `"my.org"`), so the charset check alone is **not** sufficient defense
+/// against a WHOLE segment that is exactly `.` or `..`. A dedicated
+/// whole-segment check below rejects that shape explicitly, independently
+/// of (and in addition to) [`split_owner_repo`]'s own equivalent guard —
+/// this function must not rely solely on a callee it happens to delegate
+/// to for a security-relevant rejection. Without this, text such as
+/// `"../..#5"` would produce `Some(CrossProjectHint { project: "../.." })`,
+/// which `GitHubAdapter::resolve` would forward unchecked into a request
+/// whose path is subject to RFC3986 dot-segment normalisation, redirecting
+/// the bot's authenticated GitHub API request to a different endpoint
+/// entirely. Only a WHOLE segment match is rejected — a literal `.` WITHIN
+/// a longer segment remains valid and must continue to be accepted.
 pub fn parse_cross_project_reference(text: &str) -> Option<CrossProjectHint> {
     // `text` must contain exactly one `#`, with at least one ASCII digit
     // after it and nothing else.
@@ -258,6 +294,10 @@ pub fn parse_cross_project_reference(text: &str) -> Option<CrossProjectHint> {
     // Everything before the `#` must be a well-formed `owner/repo` pair —
     // exactly one `/` separating two non-empty segments.
     let (owner, repo) = split_owner_repo(before_hash)?;
+
+    if owner == "." || owner == ".." || repo == "." || repo == ".." {
+        return None;
+    }
 
     let in_charset = |segment: &str| {
         segment
