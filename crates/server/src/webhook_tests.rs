@@ -1,16 +1,26 @@
+use async_trait::async_trait;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
 use chrono::Utc;
 use github_bot_sdk::{
-    client::{OwnerType, Repository, RepositoryOwner},
+    auth::{
+        AuthenticationProvider, GitHubAppId, Installation, InstallationId, InstallationPermissions,
+        InstallationToken, JsonWebToken,
+    },
+    client::{ClientConfig, GitHubClient, OwnerType, Repository, RepositoryOwner},
+    error::AuthError,
     events::{EventEnvelope, EventPayload},
     webhook::WebhookHandler,
 };
 use merge_warden_core::config::{ApplicationDefaults, RepositoryScope};
 use serde_json::json;
 use tower::ServiceExt as _;
+use wiremock::{
+    matchers::{method, path},
+    Mock, MockServer, ResponseTemplate,
+};
 
 use super::{AppState, MergeWardenWebhookHandler};
 use crate::test_support::{github_client_for, test_app_state, TestAppStateOptions};
@@ -863,4 +873,375 @@ async fn handle_event_outcome_matches_is_repository_in_scope_for_status_events()
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Task 12.0 planning-gap regression: GitHub tracker provider wiring
+//
+// A post-implementation audit of the pluggable-issue-tracker feature
+// (ADR-007 / FR-012 / FR-013) found that `MergeWarden::with_github_tracker_provider`
+// (Task 8.0's builder method, which injects a working GitHub
+// `IssueTrackerProvider`) is never called anywhere in `crates/server`. This
+// means that in a real deployment, `verify_exists = true` with the default
+// (zero-config) GitHub tracker — the headline "no additional setup" use
+// case FR-012/FR-013 explicitly call out — always fails with
+// `IssueTrackerError::InvalidConfiguration("no GitHub tracker provider
+// configured")`, regardless of whether the referenced work item actually
+// exists and is open.
+//
+// # Testing-strategy decision
+//
+// The existing offline test-harness trick used throughout this file
+// (omitting `installation.id` to reach a fast, network-free
+// "Missing installation ID" discriminator) stops BEFORE the GitHub tracker
+// provider is ever consulted, so it cannot distinguish wired from unwired.
+// `MergeWarden`'s `github_tracker_provider` field is also private with no
+// public accessor. The only way to observe whether
+// `.with_github_tracker_provider(...)` was called at this site is to drive
+// the whole pipeline end to end and observe its one GitHub-API-visible side
+// effect: a wired `GitHubAdapter::resolve()` call issues `GET
+// /repos/{owner}/{repo}/issues/{number}` against the *referenced work
+// item's* number — deliberately different from the PR's own number so it
+// can never be confused with any other call `process_pull_request` makes
+// (PR fetch, PR files, comments, labels, check-runs, commit statuses).
+//
+// A full GitHub-App JWT/installation-token exchange is avoided entirely by
+// supplying a custom, in-process `AuthenticationProvider` (`WiremockAuth`)
+// that synthesizes a token without any network call — the same technique
+// already used by `crates/developer_platforms/src/github_tests.rs`'s
+// `MockAuth`. Every other GitHub REST call `process_pull_request` makes is
+// mocked permissively (empty lists / no-op 200s) so the pipeline can run to
+// completion without erroring out before it ever reaches the work-item
+// check.
+// ---------------------------------------------------------------------------
+
+/// Minimal `AuthenticationProvider` that synthesizes installation tokens
+/// without ever making a network call, so the GitHub App
+/// JWT/installation-token exchange never needs to be mocked. Mirrors
+/// `crates/developer_platforms/src/github_tests.rs`'s `MockAuth` (not
+/// shared across crates — same precedent as other test doubles in this
+/// codebase that are deliberately duplicated per test file).
+struct WiremockAuth;
+
+#[async_trait]
+impl AuthenticationProvider for WiremockAuth {
+    async fn app_token(&self) -> Result<JsonWebToken, AuthError> {
+        let app_id = GitHubAppId::new(1);
+        let expires_at = Utc::now() + chrono::Duration::minutes(10);
+        Ok(JsonWebToken::new(
+            "test.jwt.token".to_string(),
+            app_id,
+            expires_at,
+        ))
+    }
+
+    async fn installation_token(
+        &self,
+        _installation_id: InstallationId,
+    ) -> Result<InstallationToken, AuthError> {
+        let id = InstallationId::new(12345);
+        let expires_at = Utc::now() + chrono::Duration::hours(1);
+        Ok(InstallationToken::new(
+            "ghs_test_token".to_string(),
+            id,
+            expires_at,
+            InstallationPermissions::default(),
+            vec![],
+        ))
+    }
+
+    async fn refresh_installation_token(
+        &self,
+        installation_id: InstallationId,
+    ) -> Result<InstallationToken, AuthError> {
+        self.installation_token(installation_id).await
+    }
+
+    async fn list_installations(&self) -> Result<Vec<Installation>, AuthError> {
+        Ok(vec![])
+    }
+
+    async fn get_installation_repositories(
+        &self,
+        _installation_id: InstallationId,
+    ) -> Result<Vec<github_bot_sdk::auth::Repository>, AuthError> {
+        Ok(vec![])
+    }
+}
+
+/// Builds a `GitHubClient` whose every REST call targets `server_uri`,
+/// authenticated via `WiremockAuth` (no network calls for the token
+/// exchange itself).
+fn wiremock_github_client(server_uri: &str) -> GitHubClient {
+    GitHubClient::builder(WiremockAuth)
+        .config(
+            ClientConfig::default()
+                .with_github_api_url(server_uri.to_string())
+                .with_max_retries(0),
+        )
+        .build()
+        .expect("GitHubClient must build against a wiremock server")
+}
+
+/// Base64 of:
+/// ```toml
+/// schemaVersion = 1
+///
+/// [policies.pullRequests.workItem]
+/// required = true
+/// verify_exists = true
+/// ```
+///
+/// Sets `enforce_work_item_references = true` and `verify_exists = true`
+/// with the tracker left at its zero-config default (`TrackerConfig::GitHub`)
+/// — exactly FR-012/FR-013's headline "no additional setup" scenario.
+const REPO_CONFIG_VERIFY_EXISTS_TOML_B64: &str =
+    "c2NoZW1hVmVyc2lvbiA9IDEKCltwb2xpY2llcy5wdWxsUmVxdWVzdHMud29ya0l0ZW1dCnJlcXVpcmVkID0gdHJ1ZQp2ZXJpZnlfZXhpc3RzID0gdHJ1ZQo=";
+
+/// Mounts every GitHub REST endpoint `process_pull_request` could plausibly
+/// call for a minimal, non-draft, non-oversized PR referencing
+/// `#<work_item_number>` in its body, EXCEPT the referenced-issue fetch
+/// itself (`GET /repos/owner/repo/issues/{work_item_number}`), which is also
+/// mounted here but is the one endpoint this test suite's assertions key on.
+async fn mount_minimal_process_pull_request_mocks(
+    server: &MockServer,
+    pr_number: u64,
+    work_item_number: u64,
+) {
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1,
+            "name": "repo",
+            "full_name": "owner/repo",
+            "default_branch": "main",
+            "private": false,
+            "html_url": "https://github.com/owner/repo"
+        })))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/contents/.github/merge-warden.toml"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "file",
+            "encoding": "base64",
+            "name": "merge-warden.toml",
+            "path": ".github/merge-warden.toml",
+            "content": REPO_CONFIG_VERIFY_EXISTS_TOML_B64,
+        })))
+        .mount(server)
+        .await;
+
+    let pr_json = json!({
+        "id": 9000 + pr_number,
+        "node_id": "PR_X",
+        "number": pr_number,
+        "title": "feat: exercise github tracker provider wiring",
+        "body": format!("Fixes #{work_item_number}"),
+        "state": "open",
+        "user": { "login": "alice", "id": 42, "node_id": "U_42", "type": "User" },
+        "head": {
+            "ref": "feature",
+            "sha": "abc123",
+            "repo": { "id": 9, "name": "repo", "full_name": "owner/repo" }
+        },
+        "base": {
+            "ref": "main",
+            "sha": "def456",
+            "repo": { "id": 9, "name": "repo", "full_name": "owner/repo" }
+        },
+        "draft": false,
+        "merged": false,
+        "mergeable": null,
+        "merge_commit_sha": null,
+        "assignees": [],
+        "requested_reviewers": [],
+        "labels": [],
+        "milestone": null,
+        "created_at": "2024-01-01T00:00:00Z",
+        "updated_at": "2024-01-01T00:00:00Z",
+        "closed_at": null,
+        "merged_at": null,
+        "html_url": "https://github.com/owner/repo/pull/1"
+    });
+
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/repo/pulls/{pr_number}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/repo/pulls/{pr_number}/files")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/check-runs"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 1 })))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/commits/abc123/statuses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/owner/repo/issues/{pr_number}/comments"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/repos/owner/repo/issues/{pr_number}/comments"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 1,
+            "body": "",
+            "user": { "id": 1, "login": "bot" }
+        })))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(server)
+        .await;
+
+    // THE discriminator: only ever reachable via a wired
+    // `GitHubAdapter::resolve()` call. Deliberately a different number from
+    // `pr_number` so it can't be confused with any PR-shaped request.
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/repo/issues/{work_item_number}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1,
+            "node_id": "I_1",
+            "number": work_item_number,
+            "title": "Test Issue",
+            "body": null,
+            "state": "open",
+            "user": { "id": 1, "login": "user", "node_id": "U_1", "type": "User" },
+            "assignees": [],
+            "labels": [],
+            "milestone": null,
+            "comments": 0,
+            "created_at": "2024-01-01T00:00:00Z",
+            "updated_at": "2024-01-01T00:00:00Z",
+            "closed_at": null,
+            "html_url": "https://github.com/owner/repo/issues/1"
+        })))
+        .mount(server)
+        .await;
+}
+
+/// Counts GET requests `server` received at exactly `expected_path`.
+async fn count_get_requests(server: &MockServer, expected_path: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("wiremock server must record received requests")
+        .iter()
+        .filter(|r| r.method.as_str() == "GET" && r.url.path() == expected_path)
+        .count()
+}
+
+/// RED (pre-fix): `webhook.rs`'s
+/// `MergeWardenWebhookHandler::handle_pull_request` never calls
+/// `MergeWarden::with_github_tracker_provider`, so `resolve_tracker_provider`
+/// always receives `None` for the default (zero-config) GitHub tracker, and
+/// `GitHubAdapter::resolve()` — the only code path that would ever issue
+/// `GET /repos/owner/repo/issues/{work_item_number}` — is never reached.
+/// This test currently fails (0 requests observed) and must pass (exactly 1)
+/// once `handle_pull_request`'s `MergeWarden` construction wires a real
+/// `merge_warden_issue_trackers::github::GitHubAdapter` the same way
+/// `.with_issue_provider(...)` is already wired.
+#[tokio::test]
+async fn handle_pull_request_wires_github_tracker_provider_for_default_github_tracker() {
+    let server = MockServer::start().await;
+    let pr_number: u64 = 100;
+    let work_item_number: u64 = 777;
+    mount_minimal_process_pull_request_mocks(&server, pr_number, work_item_number).await;
+
+    let github_client = wiremock_github_client(&server.uri());
+    let handler = MergeWardenWebhookHandler::new(github_client, ApplicationDefaults::default());
+    let envelope = make_pull_request_envelope("repo", pr_number as u32, Some(12345));
+
+    let result = handler.handle_event(&envelope).await;
+    assert!(
+        result.is_ok(),
+        "handle_event should complete without a hard error, got: {:?}",
+        result
+    );
+
+    let issue_path = format!("/repos/owner/repo/issues/{work_item_number}");
+    let issue_fetch_count = count_get_requests(&server, &issue_path).await;
+
+    assert_eq!(
+        issue_fetch_count, 1,
+        "verify_exists = true with the default GitHub tracker must reach a wired \
+         GitHubAdapter::resolve(), which fetches the referenced work item exactly \
+         once via GET {issue_path}. crates/server's webhook.rs never calls \
+         MergeWarden::with_github_tracker_provider, so resolve_tracker_provider \
+         currently returns Err(InvalidConfiguration(\"no GitHub tracker provider \
+         configured\")) before any such request is ever made (observed \
+         {issue_fetch_count} requests to that endpoint)."
+    );
+}
+
+/// RED (pre-fix): `webhook.rs`'s
+/// `MergeWardenWebhookHandler::handle_status_event` (the renovate-stability
+/// loop) constructs a fresh `MergeWarden` per discovered PR and ALSO never
+/// calls `MergeWarden::with_github_tracker_provider`. Same discriminator as
+/// [`handle_pull_request_wires_github_tracker_provider_for_default_github_tracker`],
+/// driven through the `status`-event path instead.
+#[tokio::test]
+async fn handle_status_event_wires_github_tracker_provider_for_default_github_tracker() {
+    let server = MockServer::start().await;
+    let pr_number: u64 = 101;
+    let work_item_number: u64 = 778;
+    mount_minimal_process_pull_request_mocks(&server, pr_number, work_item_number).await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/commits/deadbeef/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "number": pr_number }])))
+        .mount(&server)
+        .await;
+
+    let github_client = wiremock_github_client(&server.uri());
+    let handler = MergeWardenWebhookHandler::new(github_client, ApplicationDefaults::default());
+    let envelope = make_status_envelope_with_scope_fixtures(
+        "repo",
+        merge_warden_core::config::RENOVATE_STABILITY_CHECK_CONTEXT,
+        Some(12345),
+    );
+
+    let result = handler.handle_event(&envelope).await;
+    assert!(
+        result.is_ok(),
+        "handle_event should complete without a hard error, got: {:?}",
+        result
+    );
+
+    let issue_path = format!("/repos/owner/repo/issues/{work_item_number}");
+    let issue_fetch_count = count_get_requests(&server, &issue_path).await;
+
+    assert_eq!(
+        issue_fetch_count, 1,
+        "verify_exists = true with the default GitHub tracker must reach a wired \
+         GitHubAdapter::resolve() from the renovate-stability status-event path too, \
+         which fetches the referenced work item exactly once via GET {issue_path}. \
+         crates/server's webhook.rs never calls \
+         MergeWarden::with_github_tracker_provider in handle_status_event either, so \
+         resolve_tracker_provider currently returns Err(InvalidConfiguration(\"no \
+         GitHub tracker provider configured\")) before any such request is ever made \
+         (observed {issue_fetch_count} requests to that endpoint)."
+    );
 }

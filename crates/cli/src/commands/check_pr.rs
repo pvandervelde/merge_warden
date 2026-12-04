@@ -35,6 +35,10 @@ use crate::errors::CliError;
 
 use super::auth::KEY_RING_WEB_HOOK_SECRET;
 
+#[cfg(test)]
+#[path = "check_pr_tests.rs"]
+mod tests;
+
 /// Application state for the PR checking functionality
 pub struct AppState {
     /// Webhook receiver: validates HMAC-SHA256 signatures and dispatches events

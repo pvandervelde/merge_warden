@@ -2829,6 +2829,7 @@ dependencies = [
  "keyring",
  "merge_warden_core",
  "merge_warden_developer_platforms",
+ "merge_warden_issue_trackers",
  "serde",
  "serde_json",
  "tempfile",
@@ -2838,6 +2839,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]
@@ -2912,6 +2914,7 @@ dependencies = [
  "http-body-util",
  "merge_warden_core",
  "merge_warden_developer_platforms",
+ "merge_warden_issue_trackers",
  "openssl",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2928,6 +2931,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]
