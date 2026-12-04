@@ -945,6 +945,77 @@ async fn test_resolve_cross_project_hint_with_empty_owner_segment_returns_not_fo
 }
 
 // ---------------------------------------------------------------------------
+// Security Reviewer finding (Task 11.0 audit) — confused-deputy /
+// in-host request-redirection via a `.`/`..` dot-segment used as a WHOLE
+// `owner`/`repo` segment.
+//
+// Defence-in-depth gap: `split_owner_repo` (this module's own
+// `resolve()`-path validator for an already-received `CrossProjectHint`)
+// has no charset/dot-segment check either — it only rejects an empty
+// segment or an extra embedded `/`. `CrossProjectHint.project` crosses the
+// `core`/`issue_trackers` crate boundary as a plain, unvalidated `String`,
+// so this function must not trust its caller (core's extraction pipeline)
+// to have already rejected a dot-segment value — it is this adapter's own
+// last line of defence before the value reaches
+// `github_bot_sdk::client::issue::IssueOperations::get`, whose
+// `format!("/repos/{}/{}/issues/{}", owner, repo, n)` followed by
+// `InstallationClient::prepare_request`'s `format!("{}/{}", base, path)`
+// and a fresh `reqwest::Url::parse` call lets RFC3986 dot-segment
+// normalisation consume both the `repos` segment and the `../..`
+// components, redirecting the bot's authenticated request to a different
+// API endpoint entirely.
+//
+// Independently, `parse_cross_project_reference`'s own `in_charset` check
+// only validates the character SET (every character of `.` and `..` is
+// individually a permitted character: `.` is explicitly allowed for
+// dotted repository names), never whether an entire segment consists
+// solely of `.`/`..` — its own doc comment incorrectly frames the charset
+// check as sufficient defense against a malformed `owner/repo` shape.
+//
+// Both tests below currently FAIL: `split_owner_repo("../..")` currently
+// returns `Some(("..", ".."))` rather than `None`, and
+// `parse_cross_project_reference("../..#5")` currently returns
+// `Some(CrossProjectHint { project: "../.." })` rather than `None`.
+// ---------------------------------------------------------------------------
+
+/// Kills the confirmed exploit chain at the adapter layer, independently
+/// of whatever core's extraction pipeline does or does not reject —
+/// `split_owner_repo` must not trust its caller.
+#[test]
+fn test_split_owner_repo_rejects_double_dot_as_whole_owner_and_repo_segment() {
+    assert_eq!(
+        split_owner_repo("../.."),
+        None,
+        "split_owner_repo must reject '..' used as a WHOLE owner or repo \
+         segment -- accepting it (as Some((\"..\", \"..\"))) lets a \
+         CrossProjectHint.project value reach resolve()'s owner/repo pair \
+         unchecked, which this function is supposed to be the \
+         defence-in-depth layer against (the hint crosses the \
+         core/issue_trackers crate boundary as a plain, unvalidated \
+         String)"
+    );
+}
+
+/// Mirrors the test above through `parse_cross_project_reference`'s own,
+/// separate `in_charset` guard — a fix applied only to `split_owner_repo`
+/// (or only to `core::checks::build_cross_project_hint`) would leave this
+/// function's independent code path still vulnerable.
+#[test]
+fn test_parse_cross_project_reference_rejects_double_dot_as_whole_owner_and_repo_segment() {
+    assert_eq!(
+        parse_cross_project_reference("../..#5"),
+        None,
+        "parse_cross_project_reference's in_charset check only validates \
+         the character SET, not whole-segment shape -- every character of \
+         '..' is individually permitted (letters/digits/'_'/'.'/'-'), so \
+         it currently accepts '..' as a whole owner/repo segment and \
+         produces Some(CrossProjectHint{{ project: \"../..\" }}), which is \
+         the same dot-segment-traversal confused-deputy vulnerability \
+         confirmed at this layer, independently of core::checks"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Tier 2: adversarial tests — trait-object / Send+Sync
 // ---------------------------------------------------------------------------
 
