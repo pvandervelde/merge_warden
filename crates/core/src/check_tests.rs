@@ -3938,6 +3938,122 @@ fn extract_work_item_references_group_less_custom_pattern_still_has_no_cross_pro
 }
 
 // ---------------------------------------------------------------------------
+// Tier 2 continued — `build_cross_project_hint` validation-boundary gaps
+// (mutation-audit kills, Task 11.0 QA pass)
+//
+// `build_cross_project_hint`'s guard is
+// `if owner.is_empty() || repo.is_empty() || repo.contains('/') { return None; }`.
+// `cargo-mutants` found both `||` operators in that guard survive with
+// `&&` substituted, because the property test at
+// `prop_any_produced_hint_satisfies_the_owner_repo_and_digit_key_invariant`
+// below relies on an unconstrained `".{0,80}"` generator that is
+// vanishingly unlikely to ever randomly construct the exact
+// empty-owner-but-valid-repo or extra-slash-in-repo shapes needed to
+// trigger the gap. These four tests pin down concrete, deterministic
+// inputs for each boundary — the same class of bug Task 4.0's
+// `project_path` validator had (empty-segment / embedded-slash escaping
+// validation).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_cross_project_shape_rejects_owner_repo_hash_shape_with_empty_owner() {
+    // Kills: `replace || with && in build_cross_project_hint` at the FIRST
+    // `||` (between `owner.is_empty()` and `repo.is_empty()`). With `&&`
+    // substituted, `owner.is_empty() && repo.is_empty()` is false whenever
+    // only owner is empty, so the mutant would wrongly accept this shape
+    // and build `CrossProjectHint { project: "/goodrepo" }`.
+    let text = "/goodrepo#5";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(
+        hint, None,
+        "an owner/repo#N-shaped token with an EMPTY owner segment must \
+         never produce a cross-project hint, got: {:?}",
+        hint
+    );
+    assert_eq!(
+        bare_key, text,
+        "when no hint is produced, the verbatim input text must be \
+         returned unmodified as the fallback key, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_full_github_url_shape_with_empty_owner() {
+    // Same boundary as above, exercised through the full-GitHub-URL
+    // caller of `build_cross_project_hint` rather than the short
+    // owner/repo#N caller, since the mutant lives in the shared helper
+    // both delegate to.
+    let text = "https://github.com//goodrepo/issues/5";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(
+        hint, None,
+        "a full GitHub issue URL with an EMPTY owner segment (a doubled \
+         slash after the host) must never produce a cross-project hint, \
+         got: {:?}",
+        hint
+    );
+    assert_eq!(
+        bare_key, text,
+        "when no hint is produced, the verbatim input text must be \
+         returned unmodified as the fallback key, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_owner_repo_hash_shape_with_extra_slash_in_repo() {
+    // Kills: `replace || with && in build_cross_project_hint` at the
+    // SECOND `||` (between `repo.is_empty()` and `repo.contains('/')`).
+    // With `&&` substituted, `repo.is_empty() && repo.contains('/')` is
+    // false whenever repo is non-empty (which it always is if it contains
+    // a '/'), collapsing the guard to just `owner.is_empty()` -- so the
+    // mutant would wrongly accept a repo segment carrying a second `/` and
+    // build a `CrossProjectHint` whose `project` string embeds two
+    // slashes instead of exactly one.
+    let text = "owner/sub/repo#9";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(
+        hint, None,
+        "an owner/repo#N-shaped token whose repo segment itself contains \
+         an embedded '/' must never produce a cross-project hint (the \
+         shape is ambiguous), got: {:?}",
+        hint
+    );
+    assert_eq!(
+        bare_key, text,
+        "when no hint is produced, the verbatim input text must be \
+         returned unmodified as the fallback key, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_full_github_url_shape_with_extra_slash_in_repo() {
+    // Same boundary as above, exercised through the full-GitHub-URL
+    // caller rather than the short owner/repo#N caller.
+    let text = "https://github.com/owner/sub/repo/issues/9";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(
+        hint, None,
+        "a full GitHub issue URL whose repo segment contains an embedded \
+         '/' must never produce a cross-project hint (the shape is \
+         ambiguous), got: {:?}",
+        hint
+    );
+    assert_eq!(
+        bare_key, text,
+        "when no hint is produced, the verbatim input text must be \
+         returned unmodified as the fallback key, got: {:?}",
+        bare_key
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Tier 3 (property-based) — invariants over `parse_cross_project_shape`,
 // the shared helper underlying both `extract_closing_issue_reference`
 // (already shipped) and `extract_work_item_references` (Task 11.2's fix)
@@ -4035,4 +4151,198 @@ proptest! {
             );
         }
     }
+}
+
+// ===========================================================================
+// Security Reviewer finding (Task 11.0 audit) — confused-deputy /
+// in-host request-redirection via a `.`/`..` dot-segment used as a WHOLE
+// `owner`/`repo` segment in a cross-project reference.
+//
+// `build_cross_project_hint`'s guard is exactly:
+// `if owner.is_empty() || repo.is_empty() || repo.contains('/') { return None; }`
+// It never rejects a segment that is EXACTLY `.` or `..` — only emptiness
+// and an embedded `/` are checked. A PR body containing
+// `"fixes https://github.com/../../issues/5"` (full-URL shape) or
+// `"fixes ../..#5"` (owner/repo#N shape) therefore currently produces a
+// non-`None` `CrossProjectHint { project: "../.." }`, which flows unchanged
+// into `GitHubAdapter::resolve` -> `split_owner_repo` ->
+// `github_bot_sdk`'s `issues().get(owner, repo, n)` ->
+// `format!("/repos/{}/{}/issues/{}", owner, repo, n)` ->
+// `InstallationClient::prepare_request`'s `format!("{}/{}", base, path)` ->
+// a fresh `reqwest::Url::parse` call that RFC3986-normalises the resulting
+// string, consuming BOTH the literal `repos` segment and the `../..`
+// components — empirically confirmed to normalise to
+// `https://api.github.com/issues/5` — redirecting the bot's own
+// authenticated GitHub App installation-token request to a different API
+// endpoint than `/repos/{owner}/{repo}/issues/{n}`, driven entirely by
+// untrusted PR-body text from any contributor who can open a PR.
+//
+// These tests pin the CURRENT, vulnerable behaviour down to RED assertions
+// expecting the FIXED (rejecting) contract. They follow the exact "no hint
+// produced -> `(None, original_text)`" signal shape `build_cross_project_hint`'s
+// own existing empty-segment/extra-slash rejections already use (see the
+// `parse_cross_project_shape_rejects_*` tests above) — a malformed
+// cross-project shape falls back to treating the whole matched text as a
+// plain, non-cross-project key rather than ever being misclassified as a
+// valid (but malicious) `CrossProjectHint`.
+//
+// They currently FAIL against the vulnerable implementation, which instead
+// produces `Some(CrossProjectHint { project: "../.." })` (or similar) and a
+// stripped bare key.
+// ===========================================================================
+
+#[test]
+fn parse_cross_project_shape_rejects_full_github_url_shape_with_double_dot_owner_and_repo() {
+    // Kills the exact confirmed exploit chain: `../../issues/5` after the
+    // `https://github.com/` prefix currently parses as owner=".." repo=".."
+    // with no rejection anywhere in `build_cross_project_hint`.
+    let text = "https://github.com/../../issues/5";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(
+        hint, None,
+        "a full GitHub issue URL whose owner AND repo segments are both the \
+         dot-segment '..' must never produce a cross-project hint -- \
+         accepting it lets attacker-controlled PR body text redirect the \
+         bot's own authenticated GitHub API request via RFC3986 \
+         dot-segment normalisation (confused-deputy vulnerability), got: {:?}",
+        hint
+    );
+    assert_eq!(
+        bare_key, text,
+        "when no hint is produced, the verbatim input text must be \
+         returned unmodified as the fallback key, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_owner_repo_hash_shape_with_double_dot_owner_and_repo() {
+    let text = "../..#5";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(
+        hint, None,
+        "an owner/repo#N-shaped token whose owner AND repo segments are both \
+         the dot-segment '..' must never produce a cross-project hint, got: {:?}",
+        hint
+    );
+    assert_eq!(
+        bare_key, text,
+        "when no hint is produced, the verbatim input text must be \
+         returned unmodified as the fallback key, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_owner_repo_hash_shape_with_trailing_double_dot_repo() {
+    // Trailing `..`: a legitimate-looking owner paired with a dot-segment repo.
+    let text = "group/..#5";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(
+        hint, None,
+        "an owner/repo#N-shaped token whose repo segment alone is the \
+         dot-segment '..' must never produce a cross-project hint, got: {:?}",
+        hint
+    );
+    assert_eq!(
+        bare_key, text,
+        "when no hint is produced, the verbatim input text must be \
+         returned unmodified as the fallback key, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_owner_repo_hash_shape_with_leading_double_dot_owner() {
+    // Leading `..`: a dot-segment owner paired with a legitimate-looking repo.
+    let text = "../group#5";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(
+        hint, None,
+        "an owner/repo#N-shaped token whose owner segment alone is the \
+         dot-segment '..' must never produce a cross-project hint, got: {:?}",
+        hint
+    );
+    assert_eq!(
+        bare_key, text,
+        "when no hint is produced, the verbatim input text must be \
+         returned unmodified as the fallback key, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_owner_repo_hash_shape_with_single_dot_owner_segment() {
+    // The single-dot form `.` is the other half of the Security Reviewer's
+    // finding ("does NOT reject a segment that is exactly `.` or `..`") --
+    // a fix that special-cases only `..` and forgets the single-dot form
+    // would still pass the four tests above while remaining exploitable
+    // (RFC3986 normalisation collapses a bare `.` segment too).
+    let text = "./group#5";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(
+        hint, None,
+        "an owner/repo#N-shaped token whose owner segment alone is the \
+         dot-segment '.' must never produce a cross-project hint, got: {:?}",
+        hint
+    );
+    assert_eq!(
+        bare_key, text,
+        "when no hint is produced, the verbatim input text must be \
+         returned unmodified as the fallback key, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_owner_repo_hash_shape_with_single_dot_repo_segment() {
+    let text = "group/.#5";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(
+        hint, None,
+        "an owner/repo#N-shaped token whose repo segment alone is the \
+         dot-segment '.' must never produce a cross-project hint, got: {:?}",
+        hint
+    );
+    assert_eq!(
+        bare_key, text,
+        "when no hint is produced, the verbatim input text must be \
+         returned unmodified as the fallback key, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_accepts_literal_dot_within_segment_not_whole_segment() {
+    // Don't overcorrect: a literal '.' used WITHIN a segment name (not as
+    // the entire segment) is a legitimate, pre-existing owner/repo naming
+    // convention (e.g. "my.org", "my.repo") already exercised by
+    // `test_parse_cross_project_reference_matches_checks_rs_charset_dot_and_dash`
+    // in the issue_trackers crate, and must still be accepted by the fix.
+    let text = "my.org/my.repo#5";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(
+        hint,
+        Some(CrossProjectHint {
+            project: "my.org/my.repo".to_string(),
+        }),
+        "a literal '.' used WITHIN a segment name, as opposed to being the \
+         WHOLE segment, must still be accepted as a valid cross-project \
+         hint -- the dot-segment-traversal fix must reject '.'/'..' only \
+         when they constitute an ENTIRE owner or repo segment, got: {:?}",
+        hint
+    );
+    assert_eq!(
+        bare_key, "5",
+        "the bare issue-number key must still be extracted correctly for \
+         a legitimately-dotted owner/repo pair, got: {:?}",
+        bare_key
+    );
 }
