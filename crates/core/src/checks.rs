@@ -1711,16 +1711,7 @@ fn parse_cross_project_shape(text: &str) -> (Option<CrossProjectHint>, &str) {
 /// `text` does not have this shape at all.
 fn parse_full_github_url_shape(text: &str) -> Option<(Option<CrossProjectHint>, &str)> {
     const PREFIX: &str = "https://github.com/";
-    // `str::get` (rather than direct index slicing) defends against a
-    // `text` whose byte length happens to exceed `PREFIX.len()` without
-    // `PREFIX.len()` itself landing on a UTF-8 char boundary (possible for
-    // arbitrary, non-ASCII `text` — e.g. a custom operator pattern's own
-    // capture) — returning `None` instead of panicking.
-    let prefix_candidate = text.get(..PREFIX.len())?;
-    if !prefix_candidate.eq_ignore_ascii_case(PREFIX) {
-        return None;
-    }
-    let rest = &text[PREFIX.len()..];
+    let rest = strip_prefix_case_insensitive(text, PREFIX)?;
 
     const MARKER: &str = "/issues/";
     let marker_index = rest.to_ascii_lowercase().find(MARKER)?;
@@ -1756,12 +1747,12 @@ fn parse_owner_repo_hash_shape(text: &str) -> Option<(Option<CrossProjectHint>, 
 ///
 /// # Security / panic-safety
 ///
-/// Uses `str::get` (never direct byte-index slicing) to probe the `"GH-"`
-/// prefix candidate, so arbitrary non-ASCII `text` (e.g. a custom
-/// operator-pattern capture containing a multibyte character immediately
-/// after a `"GH"`-looking prefix) can never land a slice index off a UTF-8
-/// char boundary and panic — it instead falls through to `None`. The digit
-/// check uses `char::is_ascii_digit`, not a locale-aware/Unicode-digit
+/// The `"GH-"` prefix candidate is probed via [`strip_prefix_case_insensitive`]
+/// (never direct byte-index slicing), so arbitrary non-ASCII `text` (e.g. a
+/// custom operator-pattern capture containing a multibyte character
+/// immediately after a `"GH"`-looking prefix) can never land a slice index
+/// off a UTF-8 char boundary and panic — it instead falls through to `None`.
+/// The digit check uses `char::is_ascii_digit`, not a locale-aware/Unicode-digit
 /// predicate, so non-ASCII numerals (e.g. Arabic-Indic digits) are never
 /// misclassified as this shape.
 fn parse_bare_numeral_shape(text: &str) -> Option<(Option<CrossProjectHint>, &str)> {
@@ -1770,12 +1761,32 @@ fn parse_bare_numeral_shape(text: &str) -> Option<(Option<CrossProjectHint>, &st
     }
 
     const GH_PREFIX: &str = "GH-";
-    let prefix_candidate = text.get(..GH_PREFIX.len())?;
-    if !prefix_candidate.eq_ignore_ascii_case(GH_PREFIX) {
+    let rest = strip_prefix_case_insensitive(text, GH_PREFIX)?;
+    is_bare_digits(rest).then_some((None, rest))
+}
+
+/// Case-insensitively strips `prefix` from the start of `text`, returning the
+/// remainder, or `None` when `text` does not start with `prefix` at all.
+///
+/// Uses `str::get` (never direct byte-index slicing) to probe the candidate
+/// prefix, so a `text` shorter than `prefix`, or one whose byte length
+/// happens to exceed `prefix.len()` without `prefix.len()` itself landing on
+/// a UTF-8 char boundary (possible for arbitrary non-ASCII `text` — e.g. a
+/// custom operator pattern's own capture), can never panic — both cases fall
+/// through to `None` instead. Shared by [`parse_full_github_url_shape`]
+/// (`PREFIX = "https://github.com/"`) and [`parse_bare_numeral_shape`]
+/// (`GH_PREFIX = "GH-"`) — the only two shapes recognised by
+/// [`parse_cross_project_shape`] that match on a literal, case-insensitive
+/// prefix rather than a delimiter search (`parse_owner_repo_hash_shape`'s
+/// `#`) or a single-byte ASCII literal (`parse_bare_numeral_shape`'s own `#`
+/// branch, handled by plain `str::strip_prefix` since a one-byte ASCII
+/// prefix can never land off a char boundary).
+fn strip_prefix_case_insensitive<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let candidate = text.get(..prefix.len())?;
+    if !candidate.eq_ignore_ascii_case(prefix) {
         return None;
     }
-    let rest = &text[GH_PREFIX.len()..];
-    is_bare_digits(rest).then_some((None, rest))
+    Some(&text[prefix.len()..])
 }
 
 /// Returns `true` when `text` is non-empty and every character is an ASCII
