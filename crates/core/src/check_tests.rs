@@ -3706,6 +3706,145 @@ proptest! {
 }
 
 // ============================================================================
+// Task 12 bug-fix — end-to-end proof through `check_work_item_reference`
+// itself (not just the lower-level `extract_work_item_references`) that a
+// plain `#N` reference reaches the REAL `GitHubAdapter`-shaped contract
+// with a bare numeral key. This is the exact reachability gap Task 12.0's
+// webhook-wiring regression tests first exposed: every PRIOR end-to-end
+// test of `check_work_item_reference` used a fake `IssueTrackerProvider`
+// that didn't care about key format, so the "#777".parse::<u64>() failure
+// inside the REAL `GitHubAdapter::resolve` was never observable from here.
+// This fake provider instead records the exact `WorkItemReference` struct
+// it was called with, so the test can assert the bare-numeral contract
+// directly -- the same contract `GitHubAdapter::resolve` depends on.
+// ============================================================================
+
+/// A minimal [`IssueTrackerProvider`] test double, local to this block, that
+/// records the complete [`WorkItemReference`] passed to every `resolve()`
+/// call (not just its `key`) -- needed to assert `cross_project` reaches
+/// this boundary correctly alongside `key`, mirroring
+/// `EndToEndTrackerProvider` in `lib_tests.rs` but scoped to the
+/// `check_work_item_reference`-level (not full `process_pull_request`)
+/// tests in this file.
+struct FullReferenceRecordingProvider {
+    outcome: ScriptedOutcome,
+    calls: CallLog<Vec<WorkItemReference>>,
+}
+
+impl FullReferenceRecordingProvider {
+    fn new(outcome: ScriptedOutcome) -> Self {
+        Self {
+            outcome,
+            calls: CallLog::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl IssueTrackerProvider for FullReferenceRecordingProvider {
+    async fn resolve(
+        &self,
+        reference: &WorkItemReference,
+    ) -> Result<WorkItemResolution, IssueTrackerError> {
+        self.calls.lock().unwrap().push(reference.clone());
+        self.outcome.clone().into_result()
+    }
+
+    fn kind(&self) -> TrackerKind {
+        TrackerKind::GitHub
+    }
+}
+
+#[tokio::test]
+async fn check_work_item_reference_verify_exists_true_default_github_tracker_passes_bare_numeral_key_for_hash_shape(
+) {
+    // The exact scenario from the bug report: "fixes #123" against the
+    // DEFAULT (zero-config) GitHub tracker with verify_exists = true. Prior
+    // to the Task 12 fix, `extract_work_item_references` produced
+    // `key: "#123"`, which `GitHubAdapter::resolve` cannot parse as a u64 --
+    // this test proves `check_work_item_reference` now hands the resolved
+    // provider a BARE numeral key, matching `WorkItemReference::key`'s own
+    // documented contract.
+    let user = create_user(123, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("fixes #123"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = FullReferenceRecordingProvider::new(ScriptedOutcome::Open);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task12-bug-owner",
+        "task12-bug-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(
+        result.is_valid(),
+        "the scripted Open outcome must pass the check end to end, got: {:?}",
+        result
+    );
+    assert_eq!(
+        provider.calls.lock().unwrap().as_slice(),
+        [WorkItemReference {
+            key: "123".to_string(),
+            cross_project: None,
+        }]
+        .as_slice(),
+        "check_work_item_reference must call resolve() with the BARE \
+         numeral key '123', not the verbatim matched text '#123' -- a \
+         real GitHubAdapter::resolve would otherwise fail \
+         '#123'.parse::<u64>() and never make an HTTP call at all"
+    );
+}
+
+#[tokio::test]
+async fn check_work_item_reference_verify_exists_true_default_github_tracker_passes_bare_numeral_key_for_gh_shape(
+) {
+    // Companion to the test above for the GH-NNN alternative, which is
+    // affected by the identical bug (both the plain `#N` and `GH-N`
+    // alternatives fell through `parse_cross_project_shape`'s pre-fix
+    // verbatim fallback).
+    let user = create_user(456, "developer");
+    let pr = create_pull_request(1, "feat: add feature", Some("closes GH-321"), Some(user));
+    let bypass_rule = create_bypass_rule_disabled();
+    let config = verify_exists_config(
+        TrackerConfig::GitHub,
+        WORK_ITEM_REGEX,
+        no_tracker_profiles(),
+    );
+    let provider = FullReferenceRecordingProvider::new(ScriptedOutcome::Open);
+
+    let result = check_work_item_reference(
+        &pr,
+        &bypass_rule,
+        &config,
+        "task12-bug-owner",
+        "task12-bug-repo",
+        Some(&provider),
+    )
+    .await;
+
+    assert!(result.is_valid());
+    assert_eq!(
+        provider.calls.lock().unwrap().as_slice(),
+        [WorkItemReference {
+            key: "321".to_string(),
+            cross_project: None,
+        }]
+        .as_slice(),
+        "check_work_item_reference must call resolve() with the BARE \
+         numeral key '321', not the verbatim matched text 'GH-321'"
+    );
+}
+
+// ============================================================================
 // Task 11 — Cross-Project Reference Resolution Precedence
 // (ADR-007 decision point 4: cross-project precedence is unconditional,
 // never configurable; docs/spec/interfaces/issue-tracker.md §5)
@@ -3744,6 +3883,24 @@ fn work_item_regex() -> std::sync::Arc<regex::Regex> {
 // WORK_ITEM_REGEX's 4 reference-shape alternatives
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Task 12 bug-fix correction (post-Task-11 regression discovered by Task
+// 12.0's webhook-wiring tests): the two tests immediately below used to
+// assert `key: "#42"`/`key: "GH-77"` -- the verbatim matched text, `#`/`GH-`
+// prefix intact. That was ITSELF the bug: `WorkItemReference::key`'s own
+// doc comment (`crates/issue_trackers/src/lib.rs`) mandates a BARE numeral
+// for a GitHub-shaped key (e.g. `"123"`), and `GitHubAdapter::resolve`
+// (`crates/issue_trackers/src/github.rs`) does `reference.key.parse::<u64>()`
+// with no prefix stripping whatsoever -- so `"#42".parse::<u64>()` always
+// failed, meaning `verify_exists = true` against the zero-config default
+// GitHub tracker NEVER actually worked for the most common `#N`/`GH-N`
+// reference shapes; every PR using them hard-failed the work-item check
+// even when the referenced issue genuinely existed and was open. These
+// fixtures are updated, not duplicated, to assert the CORRECT bare-numeral
+// contract -- identical precedent to Task 4.0/Task 11.0's own "stale
+// fixture predates a correctness fix" pattern.
+// ---------------------------------------------------------------------------
+
 #[test]
 fn extract_work_item_references_hash_number_shape_has_no_cross_project() {
     let regex = work_item_regex();
@@ -3752,11 +3909,12 @@ fn extract_work_item_references_hash_number_shape_has_no_cross_project() {
     assert_eq!(
         refs,
         vec![WorkItemReference {
-            key: "#42".to_string(),
+            key: "42".to_string(),
             cross_project: None,
         }],
-        "a plain #NNN reference must keep the verbatim matched text as the \
-         key and carry no cross-project hint, got: {:?}",
+        "a plain #NNN reference must strip the leading '#' and carry no \
+         cross-project hint -- GitHubAdapter::resolve parses `key` as a \
+         bare u64 with no prefix stripping of its own, got: {:?}",
         refs
     );
 }
@@ -3769,11 +3927,75 @@ fn extract_work_item_references_gh_prefixed_shape_has_no_cross_project() {
     assert_eq!(
         refs,
         vec![WorkItemReference {
-            key: "GH-77".to_string(),
+            key: "77".to_string(),
             cross_project: None,
         }],
-        "a GH-NNN reference must keep the verbatim matched text as the key \
-         and carry no cross-project hint, got: {:?}",
+        "a GH-NNN reference must strip the leading 'GH-' and carry no \
+         cross-project hint -- GitHubAdapter::resolve parses `key` as a \
+         bare u64 with no prefix stripping of its own, got: {:?}",
+        refs
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 12 bug-fix — new tests pinned to the exact numerals from the bug
+// report ("fixes #777" / "GH-456"), for direct traceability to the
+// originally-reported scenario.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn extract_work_item_references_hash_number_shape_strips_github_prefix_for_reported_bug_777() {
+    let regex = work_item_regex();
+    let refs = extract_work_item_references(&regex, "fixes #777");
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "777".to_string(),
+            cross_project: None,
+        }],
+        "'fixes #777' must extract key '777' (bare numeral), not '#777' \
+         verbatim, got: {:?}",
+        refs
+    );
+}
+
+#[test]
+fn extract_work_item_references_gh_prefixed_shape_strips_github_prefix_for_reported_bug_456() {
+    let regex = work_item_regex();
+    let refs = extract_work_item_references(&regex, "fixes GH-456");
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "456".to_string(),
+            cross_project: None,
+        }],
+        "'fixes GH-456' must extract key '456' (bare numeral), not \
+         'GH-456' verbatim, got: {:?}",
+        refs
+    );
+}
+
+#[test]
+fn extract_work_item_references_gh_prefixed_shape_strips_lowercase_gh_prefix() {
+    // WORK_ITEM_REGEX is compiled with the `(?i)` flag, so `gh-456` (and
+    // any other casing of the `GH-` literal) matches the same alternative
+    // as `GH-456` -- the stripping logic must not be case-sensitive only
+    // for the exact-uppercase spelling, or it would silently leave a
+    // lowercase-cased match prefixed.
+    let regex = work_item_regex();
+    let refs = extract_work_item_references(&regex, "closes gh-456");
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "456".to_string(),
+            cross_project: None,
+        }],
+        "a lowercase 'gh-456' reference must still strip to bare key \
+         '456', matching WORK_ITEM_REGEX's own case-insensitive matching \
+         of the GH- literal, got: {:?}",
         refs
     );
 }
@@ -3872,10 +4094,11 @@ fn extract_work_item_references_mixed_same_repo_and_cross_repo_same_numeral_do_n
     );
     assert!(
         refs.contains(&WorkItemReference {
-            key: "#42".to_string(),
+            key: "42".to_string(),
             cross_project: None,
         }),
-        "the same-repo reference must survive untouched, got: {:?}",
+        "the same-repo reference must be extracted with its '#' prefix \
+         stripped to the bare numeral key '42' (Task 12 bug-fix), got: {:?}",
         refs
     );
     assert!(
@@ -3935,6 +4158,330 @@ fn extract_work_item_references_group_less_custom_pattern_still_has_no_cross_pro
          the key, with no cross-project hint, got: {:?}",
         refs
     );
+}
+
+#[test]
+fn extract_work_item_references_custom_pattern_resembling_a_github_shape_is_not_stripped() {
+    // Design-scope guard: the stripping fix must be triggered by the
+    // SHAPE of the already-isolated matched text (exactly `#\d+` or,
+    // case-insensitively, `GH-\d+`, both anchored start-to-end), never by
+    // which TrackerKind is configured. A custom operator pattern whose own
+    // capture happens to look GitHub-shaped (e.g. an operator who, oddly,
+    // configures `#\d+` as their OWN custom pattern for a non-GitHub
+    // tracker) still gets the same bare-numeral treatment -- there is no
+    // way, and no need, to distinguish "the built-in WORK_ITEM_REGEX's own
+    // #N alternative" from "a custom pattern that happens to produce
+    // identical captured text". This is intentional: a bare `#N`/`GH-N`
+    // shaped capture is unambiguous regardless of source.
+    let regex = crate::config::COMPILED_PATTERN_CACHE
+        .get_or_compile(r"(?i)#\d+")
+        .expect("pattern must compile");
+    let refs = extract_work_item_references(&regex, "See #42 for details");
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "42".to_string(),
+            cross_project: None,
+        }],
+        "a group-less custom pattern whose own capture happens to be \
+         shaped exactly like the built-in #N alternative is still \
+         stripped to its bare numeral -- the fix is shape-driven, not \
+         tracker-kind-driven, got: {:?}",
+        refs
+    );
+}
+
+#[test]
+fn extract_work_item_references_custom_jira_shaped_pattern_is_never_stripped() {
+    // Companion negative case: a genuinely Jira-shaped custom pattern
+    // capture ("PROJ-789") does not start with '#' and does not start
+    // with the literal "GH-" (case-insensitively), so it can never be
+    // misclassified by the new bare-numeral fallback -- it keeps falling
+    // through to the pre-existing group-0 verbatim fallback, unchanged.
+    let regex = crate::config::COMPILED_PATTERN_CACHE
+        .get_or_compile(r"(?i)PROJ-\d+")
+        .expect("pattern must compile");
+    let refs = extract_work_item_references(&regex, "See PROJ-789 for details");
+
+    assert_eq!(
+        refs,
+        vec![WorkItemReference {
+            key: "PROJ-789".to_string(),
+            cross_project: None,
+        }],
+        "a Jira-native-shaped custom pattern capture must never be \
+         stripped -- it does not match either bare-numeral shape, \
+         got: {:?}",
+        refs
+    );
+}
+
+#[test]
+fn extract_work_item_references_all_four_work_item_regex_shapes_in_one_body_are_each_correctly_keyed(
+) {
+    // Strong regression guard for task item 2: exercises all FOUR
+    // WORK_ITEM_REGEX alternatives in a single PR body and asserts each
+    // one's derived key/cross_project pair independently -- a partial fix
+    // that only handles the bare #N/GH-N shapes (or that accidentally
+    // regresses the two already-fixed cross-project shapes) would fail at
+    // least one of these four assertions.
+    let regex = work_item_regex();
+    let body = "fixes #1, closes GH-2, references https://github.com/org-a/repo-a/issues/3, relates to org-b/repo-b#4";
+    let refs = extract_work_item_references(&regex, body);
+
+    assert_eq!(refs.len(), 4, "expected exactly 4 distinct references, got: {:?}", refs);
+
+    assert!(
+        refs.contains(&WorkItemReference {
+            key: "1".to_string(),
+            cross_project: None,
+        }),
+        "the bare #1 shape must extract key '1' with no cross-project hint, got: {:?}",
+        refs
+    );
+    assert!(
+        refs.contains(&WorkItemReference {
+            key: "2".to_string(),
+            cross_project: None,
+        }),
+        "the GH-2 shape must extract key '2' with no cross-project hint, got: {:?}",
+        refs
+    );
+    assert!(
+        refs.contains(&WorkItemReference {
+            key: "3".to_string(),
+            cross_project: Some(CrossProjectHint {
+                project: "org-a/repo-a".to_string(),
+            }),
+        }),
+        "the full GitHub URL shape must extract key '3' with cross_project \
+         'org-a/repo-a', got: {:?}",
+        refs
+    );
+    assert!(
+        refs.contains(&WorkItemReference {
+            key: "4".to_string(),
+            cross_project: Some(CrossProjectHint {
+                project: "org-b/repo-b".to_string(),
+            }),
+        }),
+        "the owner/repo#N shape must extract key '4' with cross_project \
+         'org-b/repo-b', got: {:?}",
+        refs
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 12 bug-fix — adversarial boundary tests directly on
+// `parse_cross_project_shape`'s new bare-numeral fallback (the third
+// branch, reached only when neither the full-GitHub-URL nor the
+// owner/repo#N shape matched). These are stub-killers against a naive fix
+// that strips ANY leading '#'/'GH-' regardless of what follows, or that
+// fails to anchor the match to the WHOLE input text.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_cross_project_shape_strips_bare_hash_number_shape_to_bare_numeral() {
+    let (hint, bare_key) = parse_cross_project_shape("#777");
+
+    assert_eq!(hint, None, "a bare #N shape must never produce a cross-project hint");
+    assert_eq!(
+        bare_key, "777",
+        "a bare #N shape must strip the leading '#', leaving only the digits"
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_strips_bare_gh_prefixed_shape_to_bare_numeral() {
+    let (hint, bare_key) = parse_cross_project_shape("GH-456");
+
+    assert_eq!(hint, None, "a bare GH-N shape must never produce a cross-project hint");
+    assert_eq!(
+        bare_key, "456",
+        "a bare GH-N shape must strip the leading 'GH-', leaving only the digits"
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_strips_bare_gh_prefixed_shape_case_insensitively() {
+    // Mirrors WORK_ITEM_REGEX's own `(?i)` flag: "gh-", "Gh-", "gH-" must
+    // all be recognised, not just the exact-uppercase "GH-" spelling.
+    for variant in ["gh-456", "Gh-456", "gH-456", "GH-456"] {
+        let (hint, bare_key) = parse_cross_project_shape(variant);
+        assert_eq!(
+            hint, None,
+            "case variant {variant:?} of the GH- prefix must never produce a cross-project hint"
+        );
+        assert_eq!(
+            bare_key, "456",
+            "case variant {variant:?} of the GH- prefix must still strip to the bare numeral"
+        );
+    }
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_hash_shape_with_non_digit_suffix() {
+    // Stub-killer: a naive `text.strip_prefix('#')` with no further
+    // validation would wrongly strip "#12a" to "12a" -- but "#12a" is not
+    // one of WORK_ITEM_REGEX's shapes at all (its #\d+ alternative cannot
+    // match a trailing non-digit), so this must fall through to the
+    // verbatim fallback unchanged.
+    let text = "#12a";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(hint, None);
+    assert_eq!(
+        bare_key, text,
+        "a '#' followed by a non-all-digit suffix must be returned \
+         verbatim, not partially stripped, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_gh_prefix_shape_with_non_digit_suffix() {
+    let text = "GH-12x";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(hint, None);
+    assert_eq!(
+        bare_key, text,
+        "a 'GH-' followed by a non-all-digit suffix must be returned \
+         verbatim, not partially stripped, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_bare_hash_with_no_digits() {
+    let text = "#";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(hint, None);
+    assert_eq!(
+        bare_key, text,
+        "a lone '#' with no digits at all must be returned verbatim, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_gh_prefix_with_no_digits() {
+    let text = "GH-";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(hint, None);
+    assert_eq!(
+        bare_key, text,
+        "a lone 'GH-' with no digits at all must be returned verbatim, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_rejects_near_miss_gh_prefix_with_extra_leading_character() {
+    // Anchoring guard: the GH- shape match must require the WHOLE text to
+    // start with exactly "GH-" (case-insensitively) -- a near-miss like
+    // "XGH-456" (an extra leading character) must not be mistaken for it.
+    let text = "XGH-456";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(hint, None);
+    assert_eq!(
+        bare_key, text,
+        "text with an extra leading character before 'GH-' must never be \
+         treated as the bare GH-N shape, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_does_not_strip_an_arbitrarily_large_numeral_text() {
+    // This function operates purely on text shape, not numeric range --
+    // whether the resulting bare key later parses as a valid u64 is
+    // GitHubAdapter::resolve's own concern (Err(RequestFailed) on
+    // overflow), not this function's. An oversized numeral must still be
+    // stripped of its '#' prefix.
+    let text = "#99999999999999999999999999";
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(hint, None);
+    assert_eq!(bare_key, "99999999999999999999999999");
+}
+
+#[test]
+fn parse_cross_project_shape_never_panics_on_multibyte_text_immediately_after_gh_prefix_candidate()
+{
+    // Stub-killer for a byte-slicing implementation hazard: a naive
+    // `&text[..3]` (direct index slicing, mirroring the UTF-8-unsafe
+    // mistake `parse_full_github_url_shape` already defends against with
+    // `text.get(..PREFIX.len())?`) would PANIC here, because byte index 3
+    // lands inside the 4-byte UTF-8 encoding of the emoji, not on a char
+    // boundary. Must return a value, never panic.
+    let text = "GH\u{1F600}42"; // "GH" + U+1F600 (4 bytes) + "42"
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(hint, None);
+    assert_eq!(
+        bare_key, text,
+        "non-ASCII text immediately after a 'GH' prefix candidate must \
+         fall through to the verbatim fallback, never panic, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_never_panics_on_non_ascii_digits_after_hash() {
+    // Stub-killer: a naive digit check using a locale-aware or
+    // Unicode-digit predicate (e.g. `char::is_numeric()` instead of
+    // `char::is_ascii_digit()`) would wrongly accept non-ASCII numerals
+    // (e.g. Arabic-Indic digits) as a valid bare-numeral shape. The result
+    // must never panic regardless, and must not be misclassified as a
+    // valid bare-numeral shape unless every character is an ASCII digit.
+    let text = "#\u{0664}\u{0665}"; // '#' followed by Arabic-Indic digits 4, 5
+    let (hint, bare_key) = parse_cross_project_shape(text);
+
+    assert_eq!(hint, None);
+    assert_eq!(
+        bare_key, text,
+        "non-ASCII numeral characters after '#' must never be treated as \
+         the bare #N shape, got: {:?}",
+        bare_key
+    );
+}
+
+#[test]
+fn parse_cross_project_shape_regression_owner_repo_hash_shape_still_produces_hint_after_fix() {
+    // Regression guard (task item 2): the pre-existing owner/repo#N
+    // cross-project shape must still produce its hint + bare key exactly
+    // as before -- the new bare-numeral fallback is reached ONLY when
+    // both `parse_full_github_url_shape` and `parse_owner_repo_hash_shape`
+    // already returned `None`, so it must never shadow this shape.
+    let (hint, bare_key) = parse_cross_project_shape("other-org/other-repo#42");
+
+    assert_eq!(
+        hint,
+        Some(CrossProjectHint {
+            project: "other-org/other-repo".to_string(),
+        })
+    );
+    assert_eq!(bare_key, "42");
+}
+
+#[test]
+fn parse_cross_project_shape_regression_full_github_url_shape_still_produces_hint_after_fix() {
+    // Regression guard (task item 2), full-URL variant of the test above.
+    let (hint, bare_key) =
+        parse_cross_project_shape("https://github.com/other-org/other-repo/issues/42");
+
+    assert_eq!(
+        hint,
+        Some(CrossProjectHint {
+            project: "other-org/other-repo".to_string(),
+        })
+    );
+    assert_eq!(bare_key, "42");
 }
 
 // ---------------------------------------------------------------------------
@@ -4089,20 +4636,56 @@ proptest! {
     }
 
     /// Whenever a `#`-containing token does NOT have a `/` before the first
-    /// `#` (i.e. it cannot possibly be `owner/repo#N`-shaped, and is too
-    /// short/different to be the full-URL shape either, which this
-    /// restricted alphabet excludes by construction since it has no `:`),
-    /// no cross-project hint is ever produced -- covers `#N`, `GH-N`, and
-    /// any bare `#`-suffixed token with no slash.
+    /// `#`, no cross-project hint is ever produced (it cannot possibly be
+    /// `owner/repo#N`-shaped, and is too short/different to be the
+    /// full-URL shape either, which this restricted alphabet excludes by
+    /// construction since it has no `:`). `before` is constrained
+    /// non-empty here -- Task 12 bug-fix carve-out: when `before` is EMPTY,
+    /// `text` is exactly the bare `#N` shape (`"#" + digits`), which the
+    /// Task 12 fix now DOES strip (`bare_key` becomes `digits`, not the
+    /// verbatim `text`) -- that exact case is covered on its own by
+    /// `prop_bare_hash_number_shape_always_strips_to_digits` below, so it
+    /// is deliberately excluded from this property rather than silently
+    /// weakening this one's assertion.
     #[test]
     fn prop_hash_without_preceding_slash_never_produces_a_cross_project_hint(
-        before in "[a-zA-Z0-9_-]{0,20}",
+        before in "[a-zA-Z0-9_-]{1,20}",
         digits in "[0-9]{1,10}"
     ) {
         let text = format!("{before}#{digits}");
         let (hint, bare_key) = parse_cross_project_shape(&text);
         prop_assert_eq!(hint, None);
         prop_assert_eq!(bare_key, text.as_str());
+    }
+
+    /// Task 12 bug-fix invariant: for ANY run of 1+ digits, the bare `#N`
+    /// shape (exactly `"#" + digits`, nothing else) always strips to the
+    /// bare digit string, with no cross-project hint -- the fix must hold
+    /// across the full digit-length range, not just the specific numerals
+    /// pinned by the unit tests above.
+    #[test]
+    fn prop_bare_hash_number_shape_always_strips_to_digits(digits in "[0-9]{1,18}") {
+        let text = format!("#{digits}");
+        let (hint, bare_key) = parse_cross_project_shape(&text);
+        prop_assert_eq!(hint, None);
+        prop_assert_eq!(bare_key, digits.as_str());
+    }
+
+    /// Task 12 bug-fix invariant, `GH-N` variant: holds across the full
+    /// digit-length range AND across every ASCII casing of the `GH-`
+    /// literal, mirroring WORK_ITEM_REGEX's own `(?i)` flag.
+    #[test]
+    fn prop_bare_gh_prefixed_shape_always_strips_to_digits_case_insensitively(
+        digits in "[0-9]{1,18}",
+        use_lowercase_g in proptest::bool::ANY,
+        use_lowercase_h in proptest::bool::ANY,
+    ) {
+        let g = if use_lowercase_g { 'g' } else { 'G' };
+        let h = if use_lowercase_h { 'h' } else { 'H' };
+        let text = format!("{g}{h}-{digits}");
+        let (hint, bare_key) = parse_cross_project_shape(&text);
+        prop_assert_eq!(hint, None);
+        prop_assert_eq!(bare_key, digits.as_str());
     }
 
     /// Whenever `owner/repo#N`-shaped text IS recognised (both `owner` and

@@ -6717,10 +6717,14 @@ async fn test_process_pull_request_verify_exists_true_reaches_injected_tracker_p
 
     assert_eq!(
         tracker_calls.lock().unwrap().as_slice(),
-        ["#9001".to_string()].as_slice(),
+        ["9001".to_string()].as_slice(),
         "a full PR-shaped event with verify_exists=true must reach the \
          configured tracker provider's resolve() exactly once, with the \
-         extracted reference key"
+         extracted reference key stripped to its BARE numeral -- NOT the \
+         verbatim '#9001' matched text. (Task 12 bug-fix correction: the \
+         pre-fix implementation left the '#' prefix intact here, which is \
+         itself the bug under test -- a real GitHubAdapter::resolve would \
+         fail '#9001'.parse::<u64>() and never make an HTTP call at all.)"
     );
     assert!(
         result.work_item_referenced,
@@ -6956,12 +6960,16 @@ async fn test_process_pull_request_verify_exists_true_github_repository_target_u
     assert_eq!(
         full_calls.lock().unwrap().as_slice(),
         [crate::issue_tracking::WorkItemReference {
-            key: "#9005".to_string(),
+            key: "9005".to_string(),
             cross_project: None,
         }]
         .as_slice(),
         "a plain #NNN reference must never synthesise a cross_project hint \
-         -- the configured GitHubRepository target applies by default"
+         -- the configured GitHubRepository target applies by default -- \
+         AND (Task 12 bug-fix correction) the key reaching resolve() must \
+         be the BARE numeral '9005', not the verbatim '#9005' matched \
+         text; the pre-fix implementation left the '#' prefix intact here, \
+         which is itself the bug under test"
     );
 }
 
