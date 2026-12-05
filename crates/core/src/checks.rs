@@ -1047,18 +1047,22 @@ impl WorkItemValidationResult {
 /// `"closes"`, ...). A custom operator-configured pattern with no capture
 /// groups at all falls back to the whole match (group 0).
 ///
-/// The captured text is **not** further normalised — a leading `#`/`GH-`
-/// prefix, if present, is preserved verbatim in [`WorkItemReference::key`].
-/// Per-tracker-kind native-key normalisation (e.g. GitHub expecting a bare
-/// numeral) is explicitly deferred past Task 10's scope; flagged for
-/// Security/Architecture review before `verify_exists` is relied upon
-/// against a non-GitHub tracker in production.
-///
 /// Task 11.2: every matched reference's text is additionally run through
 /// [`parse_cross_project_shape`], which classifies an `owner/repo#N` or full
 /// GitHub issue URL shape and splits it into a [`CrossProjectHint`] plus the
 /// bare issue-number key — populating [`WorkItemReference::cross_project`]
 /// instead of always leaving it `None`.
+///
+/// Task 12 bug-fix: [`parse_cross_project_shape`] also strips a bare
+/// `#`/case-insensitive `GH-` prefix down to the bare numeral for the
+/// plain `#N`/`GH-N` shapes (no `cross_project` hint for these — they carry
+/// no project-scoping information at all). [`WorkItemReference::key`] is
+/// therefore always a bare numeral for every `WORK_ITEM_REGEX`-matched
+/// shape; only a custom operator-configured pattern whose own capture is
+/// shaped differently (e.g. Jira's `"PROJ-789"`) is used as-is, unmodified.
+/// This matches [`WorkItemReference::key`]'s own documented contract and
+/// [`merge_warden_issue_trackers::github::GitHubAdapter::resolve`]'s
+/// bare-`u64`-parsing expectation, which has no prefix-stripping of its own.
 ///
 /// Deduplication happens on the **raw matched text** (group 2, or group 0
 /// for a group-less custom pattern) — never on the derived bare key. Two
@@ -1629,6 +1633,22 @@ pub fn extract_closing_issue_reference(body: &str) -> Option<IssueReference> {
 /// Both shapes require a non-empty `owner` and a non-empty `repo` segment,
 /// with no further `/` inside either.
 ///
+/// Additionally recognises (Task 12 bug-fix) the bare, non-cross-project
+/// `#N` / case-insensitive `GH-N` shapes — anchored to the WHOLE isolated
+/// token — stripping the `#`/`GH-` prefix down to the bare numeral with no
+/// [`CrossProjectHint`] (there is no project-scoping information in this
+/// shape at all). This is required for
+/// [`merge_warden_issue_trackers::github::GitHubAdapter::resolve`], which
+/// parses [`WorkItemReference::key`] as a bare `u64` with no prefix
+/// stripping of its own — leaving the verbatim `"#N"`/`"GH-N"` text in the
+/// key, as this function did before Task 12, made `verify_exists = true`
+/// against the default (zero-config) GitHub tracker hard-fail every
+/// plain-shaped reference. Classification here is driven purely by the
+/// SHAPE of the already-isolated token, not by which [`TrackerKind`] is
+/// configured — a custom, non-GitHub operator pattern whose own capture
+/// happens to look like `#42` is stripped identically; one that looks like
+/// Jira's `PROJ-789` never matches either shape and is unaffected.
+///
 /// # Deliberately NOT unified with `parse_cross_project_reference`
 ///
 /// `merge_warden_issue_trackers::github::parse_cross_project_reference`
@@ -1660,15 +1680,24 @@ pub fn extract_closing_issue_reference(body: &str) -> Option<IssueReference> {
 /// with the `owner/repo` (and, for the URL shape, scheme/host/path) portion
 /// stripped.
 ///
-/// `(None, text)` — `text` returned verbatim — for every other shape
-/// (`#N`, `GH-N`, or an operator-configured pattern's own, differently
-/// shaped capture). This is the only fallback path, and matches the
-/// pre-Task-11 behaviour of using the matched text as the key unmodified.
+/// `(None, "N")` for the bare `#N`/`GH-N` shape (Task 12 bug-fix) — the
+/// second element is the bare numeral text with the `#`/`GH-` prefix
+/// stripped, and no cross-project hint, since this shape carries no
+/// project-scoping information at all.
+///
+/// `(None, text)` — `text` returned verbatim — for every other shape (an
+/// operator-configured pattern's own, differently shaped capture, e.g.
+/// Jira's `PROJ-789`). This is the final fallback path, and matches the
+/// pre-Task-11 behaviour of using the matched text as the key unmodified
+/// for any shape not recognised above.
 fn parse_cross_project_shape(text: &str) -> (Option<CrossProjectHint>, &str) {
     if let Some(result) = parse_full_github_url_shape(text) {
         return result;
     }
     if let Some(result) = parse_owner_repo_hash_shape(text) {
+        return result;
+    }
+    if let Some(result) = parse_bare_numeral_shape(text) {
         return result;
     }
     (None, text)
@@ -1710,6 +1739,50 @@ fn parse_owner_repo_hash_shape(text: &str) -> Option<(Option<CrossProjectHint>, 
     let (before, after) = (&text[..hash_index], &text[hash_index + 1..]);
 
     build_cross_project_hint(before, after)
+}
+
+/// Classifies `text` as the bare `#N` or case-insensitive `GH-N` shape —
+/// anchored to the WHOLE input, start to end — stripping the recognised
+/// prefix down to the bare numeral. Returns `None` for anything else,
+/// including a non-digit suffix, no digits at all, or any extra leading
+/// character before the prefix (e.g. `"XGH-456"`).
+///
+/// Never produces a [`CrossProjectHint`]: by construction, this shape has
+/// no project-scoping component at all.
+///
+/// Only called once both [`parse_full_github_url_shape`] and
+/// [`parse_owner_repo_hash_shape`] have already returned `None` — see
+/// [`parse_cross_project_shape`].
+///
+/// # Security / panic-safety
+///
+/// Uses `str::get` (never direct byte-index slicing) to probe the `"GH-"`
+/// prefix candidate, so arbitrary non-ASCII `text` (e.g. a custom
+/// operator-pattern capture containing a multibyte character immediately
+/// after a `"GH"`-looking prefix) can never land a slice index off a UTF-8
+/// char boundary and panic — it instead falls through to `None`. The digit
+/// check uses `char::is_ascii_digit`, not a locale-aware/Unicode-digit
+/// predicate, so non-ASCII numerals (e.g. Arabic-Indic digits) are never
+/// misclassified as this shape.
+fn parse_bare_numeral_shape(text: &str) -> Option<(Option<CrossProjectHint>, &str)> {
+    if let Some(rest) = text.strip_prefix('#') {
+        return is_bare_digits(rest).then_some((None, rest));
+    }
+
+    const GH_PREFIX: &str = "GH-";
+    let prefix_candidate = text.get(..GH_PREFIX.len())?;
+    if !prefix_candidate.eq_ignore_ascii_case(GH_PREFIX) {
+        return None;
+    }
+    let rest = &text[GH_PREFIX.len()..];
+    is_bare_digits(rest).then_some((None, rest))
+}
+
+/// Returns `true` when `text` is non-empty and every character is an ASCII
+/// digit (`'0'..='9'`) — never a locale-aware/Unicode-digit predicate, so
+/// non-ASCII numerals are rejected.
+fn is_bare_digits(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Shared tail of both [`parse_full_github_url_shape`] and

@@ -2549,7 +2549,7 @@ async fn verify_exists_false_never_calls_resolve_even_with_a_provider_injected()
     config.verify_exists = false; // the default, asserted explicitly
     config.tracker = TrackerConfig::GitHub;
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
-        "#123",
+        "123",
         ScriptedOutcome::NotFound, // would FAIL the check if ever consulted
     );
 
@@ -2591,7 +2591,7 @@ async fn verify_exists_true_open_reference_passes() {
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#1001", ScriptedOutcome::Open);
+        .with_outcome("1001", ScriptedOutcome::Open);
 
     let result = check_work_item_reference(
         &pr,
@@ -2621,7 +2621,7 @@ async fn verify_exists_true_closed_reference_fails_with_closed_outcome() {
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#1002", ScriptedOutcome::Closed);
+        .with_outcome("1002", ScriptedOutcome::Closed);
 
     let result = check_work_item_reference(
         &pr,
@@ -2648,7 +2648,7 @@ async fn verify_exists_true_not_found_reference_fails_with_not_found_outcome() {
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#1003", ScriptedOutcome::NotFound);
+        .with_outcome("1003", ScriptedOutcome::NotFound);
 
     let result = check_work_item_reference(
         &pr,
@@ -2675,7 +2675,7 @@ async fn verify_exists_true_request_failed_error_fails_with_tracker_unreachable_
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
-        "#1004",
+        "1004",
         ScriptedOutcome::RequestFailed("connection timed out".to_string()),
     );
 
@@ -2709,7 +2709,7 @@ async fn verify_exists_true_authentication_failed_error_fails_with_authenticatio
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
-        "#1005",
+        "1005",
         ScriptedOutcome::AuthenticationFailed("token expired".to_string()),
     );
 
@@ -2784,7 +2784,7 @@ async fn verify_exists_true_resolve_invalid_configuration_error_maps_to_authenti
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
-        "#1008",
+        "1008",
         ScriptedOutcome::InvalidConfiguration("scope insufficient".to_string()),
     );
 
@@ -2821,7 +2821,7 @@ async fn verify_exists_true_tracker_omitted_uses_github_this_repo() {
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#1007", ScriptedOutcome::Open);
+        .with_outcome("1007", ScriptedOutcome::Open);
 
     let result = check_work_item_reference(
         &pr,
@@ -2989,7 +2989,7 @@ async fn verify_exists_true_bypass_short_circuits_before_any_tracker_resolution(
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
-        "#2004",
+        "2004",
         ScriptedOutcome::NotFound, // would fail if ever consulted
     );
 
@@ -3024,7 +3024,7 @@ async fn verify_exists_true_config_error_pattern_short_circuits_before_any_track
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#2005", ScriptedOutcome::Open);
+        .with_outcome("2005", ScriptedOutcome::Open);
 
     let result = check_work_item_reference(
         &pr,
@@ -3109,9 +3109,9 @@ async fn verify_exists_true_any_open_reference_passes_regardless_of_position() {
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#3001", ScriptedOutcome::NotFound)
-        .with_outcome("#3002", ScriptedOutcome::Open)
-        .with_outcome("#3003", ScriptedOutcome::Closed);
+        .with_outcome("3001", ScriptedOutcome::NotFound)
+        .with_outcome("3002", ScriptedOutcome::Open)
+        .with_outcome("3003", ScriptedOutcome::Closed);
 
     let result = check_work_item_reference(
         &pr,
@@ -3156,8 +3156,8 @@ async fn verify_exists_true_failure_outcome_reflects_first_non_open_in_extractio
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#3004", ScriptedOutcome::NotFound)
-        .with_outcome("#3005", ScriptedOutcome::Closed);
+        .with_outcome("3004", ScriptedOutcome::NotFound)
+        .with_outcome("3005", ScriptedOutcome::Closed);
 
     let result = check_work_item_reference(
         &pr,
@@ -3197,8 +3197,8 @@ async fn verify_exists_true_failure_outcome_reflects_first_non_open_in_extractio
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#3006", ScriptedOutcome::Closed)
-        .with_outcome("#3007", ScriptedOutcome::NotFound);
+        .with_outcome("3006", ScriptedOutcome::Closed)
+        .with_outcome("3007", ScriptedOutcome::NotFound);
 
     let result = check_work_item_reference(
         &pr,
@@ -3238,8 +3238,8 @@ async fn verify_exists_true_all_not_found_fails_with_not_found_outcome() {
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#3008", ScriptedOutcome::NotFound)
-        .with_outcome("#3009", ScriptedOutcome::NotFound);
+        .with_outcome("3008", ScriptedOutcome::NotFound)
+        .with_outcome("3009", ScriptedOutcome::NotFound);
 
     let result = check_work_item_reference(
         &pr,
@@ -3275,7 +3275,7 @@ async fn verify_exists_true_duplicate_reference_in_body_is_resolved_only_once() 
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#4001", ScriptedOutcome::Open);
+        .with_outcome("4001", ScriptedOutcome::Open);
 
     let result = check_work_item_reference(
         &pr,
@@ -3289,7 +3289,7 @@ async fn verify_exists_true_duplicate_reference_in_body_is_resolved_only_once() 
 
     assert!(result.is_valid());
     assert_eq!(
-        provider.call_count_for("#4001"),
+        provider.call_count_for("4001"),
         1,
         "an identical reference key appearing twice in the body must be \
          resolved exactly once, not once per textual occurrence"
@@ -3459,7 +3459,7 @@ async fn verify_exists_true_cache_hit_within_ttl_calls_resolve_at_most_once_acro
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#6001", ScriptedOutcome::Open);
+        .with_outcome("6001", ScriptedOutcome::Open);
 
     // First simulated webhook event.
     let first = check_work_item_reference(
@@ -3503,7 +3503,7 @@ async fn verify_exists_true_cached_err_is_never_reused() {
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub).with_outcome(
-        "#6002",
+        "6002",
         ScriptedOutcome::RequestFailed("transient 503".to_string()),
     );
 
@@ -3551,7 +3551,7 @@ async fn verify_exists_true_different_repositories_do_not_collide_in_the_shared_
         no_tracker_profiles(),
     );
     let provider = ScriptedTrackerProvider::new(TrackerKind::GitHub)
-        .with_outcome("#6003", ScriptedOutcome::Open);
+        .with_outcome("6003", ScriptedOutcome::Open);
 
     let _ = check_work_item_reference(
         &pr,
@@ -3620,7 +3620,15 @@ proptest! {
                     1 => (ScriptedOutcome::Closed, Some(WorkItemOutcome::Closed)),
                     _ => (ScriptedOutcome::NotFound, Some(WorkItemOutcome::NotFound)),
                 };
-                provider = provider.with_outcome(key, scripted);
+                // Task 12 bug-fix: `key` retains its leading '#' for
+                // generating realistic PR body text below, but the
+                // extracted `WorkItemReference::key` the provider is
+                // actually consulted with is the BARE numeral (the '#'
+                // stripped by `parse_cross_project_shape`'s new bare-shape
+                // fallback) -- the provider must be scripted on that same
+                // bare key, or every lookup here misses and silently falls
+                // back to the provider's own NotFound default.
+                provider = provider.with_outcome(key.trim_start_matches('#'), scripted);
                 if *code == 0 {
                     expect_pass = true;
                 }
@@ -4230,7 +4238,12 @@ fn extract_work_item_references_all_four_work_item_regex_shapes_in_one_body_are_
     let body = "fixes #1, closes GH-2, references https://github.com/org-a/repo-a/issues/3, relates to org-b/repo-b#4";
     let refs = extract_work_item_references(&regex, body);
 
-    assert_eq!(refs.len(), 4, "expected exactly 4 distinct references, got: {:?}", refs);
+    assert_eq!(
+        refs.len(),
+        4,
+        "expected exactly 4 distinct references, got: {:?}",
+        refs
+    );
 
     assert!(
         refs.contains(&WorkItemReference {
@@ -4285,7 +4298,10 @@ fn extract_work_item_references_all_four_work_item_regex_shapes_in_one_body_are_
 fn parse_cross_project_shape_strips_bare_hash_number_shape_to_bare_numeral() {
     let (hint, bare_key) = parse_cross_project_shape("#777");
 
-    assert_eq!(hint, None, "a bare #N shape must never produce a cross-project hint");
+    assert_eq!(
+        hint, None,
+        "a bare #N shape must never produce a cross-project hint"
+    );
     assert_eq!(
         bare_key, "777",
         "a bare #N shape must strip the leading '#', leaving only the digits"
@@ -4296,7 +4312,10 @@ fn parse_cross_project_shape_strips_bare_hash_number_shape_to_bare_numeral() {
 fn parse_cross_project_shape_strips_bare_gh_prefixed_shape_to_bare_numeral() {
     let (hint, bare_key) = parse_cross_project_shape("GH-456");
 
-    assert_eq!(hint, None, "a bare GH-N shape must never produce a cross-project hint");
+    assert_eq!(
+        hint, None,
+        "a bare GH-N shape must never produce a cross-project hint"
+    );
     assert_eq!(
         bare_key, "456",
         "a bare GH-N shape must strip the leading 'GH-', leaving only the digits"
