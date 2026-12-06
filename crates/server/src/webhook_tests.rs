@@ -692,6 +692,79 @@ async fn handle_event_outcome_matches_is_repository_in_scope_for_pull_request_ev
 // repo). See docs/spec/test-coverage.md for the full audit report.
 // ---------------------------------------------------------------------------
 
+// --- Mutation-testing kill tests (cargo-mutants): action/event-type gate ---
+//
+// `cargo mutants --package merge_warden_server --file crates/server/src/webhook.rs
+// -F "handle_pull_request|handle_status_event|build_github_tracker_provider"`
+// found a surviving mutant at webhook.rs:215 (`replace == with !=` on
+// `envelope.event_type == "pull_request"`, the guard around the
+// action-allow-list `match` in `handle_pull_request`). Neither existing test
+// exercised an action outside the allow-list, nor a `pull_request_review`
+// event (which must always be re-evaluated regardless of its own action
+// value per the comment on `handle_pull_request`). The two tests below pin
+// down both directions of that condition and killed the mutant.
+
+#[tokio::test]
+async fn handle_pull_request_skips_disallowed_action_without_reaching_installation_check() {
+    let handler = make_test_handler();
+    let repo = make_repository("some-repo");
+    // "closed" is not in handle_pull_request's action allow-list — the
+    // action filter must apply (event_type == "pull_request") and return
+    // Ok(()) before ever looking at `installation.id`, which this payload
+    // deliberately omits.
+    let envelope = EventEnvelope::new(
+        "pull_request".to_string(),
+        repo,
+        EventPayload::new(json!({
+            "action": "closed",
+            "pull_request": { "number": 1 },
+        })),
+    );
+
+    let result = handler.handle_pull_request(&envelope).await;
+
+    assert!(
+        result.is_ok(),
+        "an action outside the allow-list (e.g. 'closed') must be skipped \
+         before any installation-ID lookup, not misrouted into processing: {:?}",
+        result
+    );
+}
+
+#[tokio::test]
+async fn handle_pull_request_always_processes_pull_request_review_regardless_of_action() {
+    let handler = make_test_handler();
+    let repo = make_repository("some-repo");
+    // "submitted" is not in the pull_request action allow-list at all, but
+    // the allow-list guard must only apply when event_type == "pull_request"
+    // — a pull_request_review event is always re-evaluated regardless of its
+    // own action. Omitting installation.id makes processing fail with a
+    // specific, offline ProcessingError, which only happens if the action
+    // filter was correctly bypassed for this event type.
+    let envelope = EventEnvelope::new(
+        "pull_request_review".to_string(),
+        repo,
+        EventPayload::new(json!({
+            "action": "submitted",
+            "pull_request": { "number": 1 },
+        })),
+    );
+
+    let result = handler.handle_pull_request(&envelope).await;
+
+    match &result {
+        Err(e) => assert!(
+            e.to_string().contains("Missing installation ID"),
+            "expected error containing 'Missing installation ID', got: {e}"
+        ),
+        Ok(()) => panic!(
+            "pull_request_review events must always be processed regardless of \
+             action — the action allow-list must not apply to them, but this \
+             event was incorrectly skipped"
+        ),
+    }
+}
+
 #[tokio::test]
 async fn handle_event_treats_object_repository_name_as_malformed() {
     let handler = make_test_handler_with_scope(None);
