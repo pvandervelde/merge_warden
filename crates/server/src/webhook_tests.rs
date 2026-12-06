@@ -1431,9 +1431,7 @@ async fn mount_minimal_process_pull_request_mocks_non_default_tracker(
         .await;
 
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/repos/owner/repo/pulls/{pr_number}/files"
-        )))
+        .and(path(format!("/repos/owner/repo/pulls/{pr_number}/files")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
         .mount(server)
         .await;
