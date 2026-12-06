@@ -1318,3 +1318,338 @@ async fn handle_status_event_wires_github_tracker_provider_for_default_github_tr
          (observed {issue_fetch_count} requests to that endpoint)."
     );
 }
+
+// ---------------------------------------------------------------------------
+// Task 12.4: outermost-entry-point coverage for a NON-default tracker
+// ---------------------------------------------------------------------------
+
+/// Base64 of:
+/// ```toml
+/// schemaVersion = 1
+///
+/// [policies.pullRequests.workItem]
+/// required = true
+/// verify_exists = true
+/// pattern = '[A-Z]+-\d+'
+///
+/// [policies.pullRequests.workItem.tracker]
+/// kind = "jira"
+/// profile = "jira-main"
+/// project_key = "PROJ"
+/// ```
+///
+/// Selects a NON-default tracker (`kind = "jira"`, naming the
+/// `"jira-main"` operator profile) with `verify_exists = true` — Task
+/// 12.4's scenario. `pattern` is deliberately overridden away from the
+/// GitHub-shaped built-in default: `validate_tracker_configuration` rejects
+/// any non-GitHub tracker left at that default (issue-tracker.md §3.7's
+/// tracker/pattern-alignment check). Written as a TOML *literal* string
+/// (single quotes) so `\d` needs no doubled-backslash escaping — a TOML
+/// *basic* string would otherwise reject `\d` outright as an unrecognised
+/// escape sequence, silently falling back to compiled-in defaults via
+/// `handle_pull_request`'s "Failed to resolve PR config" warning path
+/// instead of ever reaching this test's intended Jira dispatch.
+const REPO_CONFIG_NON_DEFAULT_TRACKER_TOML_B64: &str =
+    "c2NoZW1hVmVyc2lvbiA9IDEKCltwb2xpY2llcy5wdWxsUmVxdWVzdHMud29ya0l0ZW1dCnJlcXVpcmVkID0gdHJ1ZQp2ZXJpZnlfZXhpc3RzID0gdHJ1ZQpwYXR0ZXJuID0gJ1tBLVpdKy1cZCsnCgpbcG9saWNpZXMucHVsbFJlcXVlc3RzLndvcmtJdGVtLnRyYWNrZXJdCmtpbmQgPSAiamlyYSIKcHJvZmlsZSA9ICJqaXJhLW1haW4iCnByb2plY3Rfa2V5ID0gIlBST0oiCg==";
+
+/// Mounts every GitHub REST endpoint `process_pull_request` could plausibly
+/// call for a minimal, non-draft, non-oversized PR whose body references
+/// `work_item_key` (a Jira-shaped key, e.g. `"PROJ-123"` — never a bare
+/// `#<number>`), configured with
+/// [`REPO_CONFIG_NON_DEFAULT_TRACKER_TOML_B64`].
+///
+/// Deliberately never mounts `GET /repos/owner/repo/issues/*` — a
+/// correctly-dispatching `resolve_tracker_provider` must never call it once
+/// the repository has selected a non-GitHub tracker.
+async fn mount_minimal_process_pull_request_mocks_non_default_tracker(
+    server: &MockServer,
+    pr_number: u64,
+    work_item_key: &str,
+) {
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1,
+            "name": "repo",
+            "full_name": "owner/repo",
+            "default_branch": "main",
+            "private": false,
+            "html_url": "https://github.com/owner/repo"
+        })))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/contents/.github/merge-warden.toml"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "file",
+            "encoding": "base64",
+            "name": "merge-warden.toml",
+            "path": ".github/merge-warden.toml",
+            "content": REPO_CONFIG_NON_DEFAULT_TRACKER_TOML_B64,
+        })))
+        .mount(server)
+        .await;
+
+    let pr_json = json!({
+        "id": 9000 + pr_number,
+        "node_id": "PR_X",
+        "number": pr_number,
+        "title": "feat: exercise non-default tracker wiring",
+        "body": format!("Fixes {work_item_key}"),
+        "state": "open",
+        "user": { "login": "alice", "id": 42, "node_id": "U_42", "type": "User" },
+        "head": {
+            "ref": "feature",
+            "sha": "abc123",
+            "repo": { "id": 9, "name": "repo", "full_name": "owner/repo" }
+        },
+        "base": {
+            "ref": "main",
+            "sha": "def456",
+            "repo": { "id": 9, "name": "repo", "full_name": "owner/repo" }
+        },
+        "draft": false,
+        "merged": false,
+        "mergeable": null,
+        "merge_commit_sha": null,
+        "assignees": [],
+        "requested_reviewers": [],
+        "labels": [],
+        "milestone": null,
+        "created_at": "2024-01-01T00:00:00Z",
+        "updated_at": "2024-01-01T00:00:00Z",
+        "closed_at": null,
+        "merged_at": null,
+        "html_url": "https://github.com/owner/repo/pull/1"
+    });
+
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/repo/pulls/{pr_number}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/owner/repo/pulls/{pr_number}/files"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/check-runs"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 1 })))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/commits/abc123/statuses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/owner/repo/issues/{pr_number}/comments"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/repos/owner/repo/issues/{pr_number}/comments"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 1,
+            "body": "",
+            "user": { "id": 1, "login": "bot" }
+        })))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(server)
+        .await;
+}
+
+/// Task 12.4 (cross-spec sweep, outermost-entry-point coverage): proves a
+/// NON-default tracker (Jira) — configured via the operator's
+/// `ApplicationDefaults.tracker_profiles` plus a repository-level
+/// `tracker.kind = "jira"` selection — is threaded correctly all the way
+/// from `crates/server`'s REAL bootstrap
+/// (`MergeWardenWebhookHandler::handle_pull_request`) through
+/// `resolve_pull_request_config` →
+/// `CurrentPullRequestValidationConfiguration.tracker`/`.tracker_profiles` →
+/// `MergeWarden::check_work_item_reference` →
+/// `crate::tracker_provider::resolve_tracker_provider` →
+/// `merge_warden_issue_trackers::factory::build_non_github_provider` → the
+/// REAL, production `JiraAdapter::new`/`resolve` — never a hand-rolled
+/// `IssueTrackerProvider` test double, and never silently falling back to
+/// the GitHub default tracker.
+///
+/// # Why this cannot observe a wiremock-recorded, successful Jira response
+///
+/// `JiraAdapter::new` (the only production constructor reachable outside
+/// `#[cfg(test)]`) calls `merge_warden_issue_trackers::http::build_hardened_client`,
+/// which both (a) rejects any `base_url` that does not start with
+/// `"https://"` at construction time, and (b) additionally sets
+/// `reqwest::ClientBuilder::https_only(true)` on the client itself
+/// (ADR-007 §6 point 1, defense-in-depth, re-enforced at request time).
+/// `wiremock` 0.6.x has no TLS/HTTPS listener support at all, so there is no
+/// way to stand up a test double this adapter's hardened client would ever
+/// complete a request against while pointed at an `https://` URL — the same
+/// constraint `crates/issue_trackers`'s own
+/// `test_build_hardened_client_rejects_a_plaintext_request_to_a_live_reachable_server`
+/// documents and exploits from the other direction.
+///
+/// This test instead configures the Jira profile's `base_url` as
+/// `https://<this wiremock server's own host:port>` — passing every
+/// config-time validation (`https://` prefix, matching profile kind,
+/// scoping charset, tracker/pattern alignment) — so the REAL `JiraAdapter`
+/// is constructed and its REAL `resolve()` is actually invoked, attempting
+/// a genuine TLS handshake against the (plaintext-only) `wiremock`
+/// listener. That handshake can only ever fail, which `JiraAdapter::resolve`
+/// surfaces as `IssueTrackerError::RequestFailed(reqwest's own error text)`,
+/// correctly mapped to `WorkItemOutcome::TrackerUnreachable` and rendered as
+/// a distinct, maintainer-facing PR comment whose embedded detail text
+/// includes the real `reqwest::Error` — which in turn embeds the target
+/// URL, so the comment itself proves a genuine attempt was made against
+/// *this test's* Jira endpoint (not GitHub's).
+///
+/// This is the strongest assertion achievable without weakening ADR-007's
+/// HTTPS-only production hardening (which a verification task must not do):
+/// it proves every hop of the threading pipeline reaches real adapter
+/// construction and a real attempted network call, and — the discriminator
+/// that matters most for Task 12.4 — that GitHub's own
+/// `GET /repos/owner/repo/issues/*` endpoint is never called, proving
+/// dispatch left the GitHub path entirely rather than silently defaulting
+/// back to it.
+#[tokio::test]
+async fn handle_pull_request_wires_non_default_tracker_through_real_bootstrap() {
+    let server = MockServer::start().await;
+    let pr_number: u64 = 102;
+    let work_item_key = "PROJ-123";
+    mount_minimal_process_pull_request_mocks_non_default_tracker(&server, pr_number, work_item_key)
+        .await;
+
+    // A fresh, guaranteed-unique environment variable name so concurrently
+    // running tests never observe each other's token, mirroring
+    // `crates/issue_trackers`'s own `jira_tests.rs::test_token_env_var`.
+    let token_env_var = "MERGE_WARDEN_TEST_JIRA_TOKEN_WEBHOOK_NON_DEFAULT_TRACKER_E2E";
+    std::env::set_var(token_env_var, "test-token-value");
+
+    // `server.uri()` is `http://127.0.0.1:PORT` — swap only the scheme so
+    // the configured profile's `base_url` passes every `https://`-prefix
+    // check while still pointing at this test's real, plaintext wiremock
+    // listener (see this test's own doc comment for why the connection
+    // itself can never actually complete).
+    let https_base_url = server.uri().replacen("http://", "https://", 1);
+
+    let mut tracker_profiles = std::collections::HashMap::new();
+    tracker_profiles.insert(
+        "jira-main".to_string(),
+        merge_warden_issue_trackers::TrackerProfile::Jira {
+            base_url: https_base_url.clone(),
+            auth_token_env: token_env_var.to_string(),
+        },
+    );
+    let policies = ApplicationDefaults {
+        tracker_profiles,
+        ..ApplicationDefaults::default()
+    };
+
+    let github_client = wiremock_github_client(&server.uri());
+    let handler = MergeWardenWebhookHandler::new(github_client, policies);
+    let envelope = make_pull_request_envelope("repo", pr_number as u32, Some(12345));
+
+    let result = handler.handle_event(&envelope).await;
+    assert!(
+        result.is_ok(),
+        "handle_event should complete without a hard error even though the \
+         downstream tracker call itself fails (an unreachable tracker is a \
+         reported check failure, not a handler error); got: {:?}",
+        result
+    );
+
+    let issue_requests = server
+        .received_requests()
+        .await
+        .expect("wiremock server must record received requests")
+        .iter()
+        .filter(|r| {
+            // The one and only path `GitHubAdapter::resolve()` ever issues
+            // is a BARE `/repos/owner/repo/issues/{number}` work-item
+            // fetch, with GET and nothing after the numeric suffix.
+            // `/repos/owner/repo/issues/{pr_number}/comments` and
+            // `/repos/owner/repo/issues/{pr_number}/labels` share the same
+            // prefix but are unrelated, always-mounted PR-comment/label
+            // endpoints that must not be miscounted here.
+            let p = r.url.path();
+            match p.strip_prefix("/repos/owner/repo/issues/") {
+                Some(suffix) => r.method.as_str() == "GET" && suffix.parse::<u64>().is_ok(),
+                None => false,
+            }
+        })
+        .count();
+    assert_eq!(
+        issue_requests, 0,
+        "a repository configured with a non-default (Jira) tracker must never reach \
+         GitHub's own issues endpoint — observed {issue_requests} request(s) to \
+         /repos/owner/repo/issues/*, which would mean resolve_tracker_provider fell \
+         back to (or was never routed away from) the GitHub default tracker instead \
+         of honouring the repository's configured tracker.kind = \"jira\""
+    );
+
+    let comment_requests = server
+        .received_requests()
+        .await
+        .expect("wiremock server must record received requests")
+        .into_iter()
+        .filter(|r| {
+            r.method.as_str() == "POST"
+                && r.url.path() == format!("/repos/owner/repo/issues/{pr_number}/comments")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        comment_requests.len(),
+        1,
+        "the work-item-verification failure must be reported via exactly one posted \
+         PR comment"
+    );
+    let comment_body = comment_requests[0]
+        .body_json::<serde_json::Value>()
+        .expect("posted comment body must be valid JSON");
+    let comment_text = comment_body["body"]
+        .as_str()
+        .expect("posted comment JSON must carry a string \"body\" field")
+        .to_string();
+
+    assert!(
+        comment_text.contains("could not be reached"),
+        "a Jira connection that can never complete (HTTPS-only enforcement against a \
+         plaintext double) must be reported as WorkItemOutcome::TrackerUnreachable's \
+         dedicated comment text; got comment body: {comment_text:?}"
+    );
+    assert!(
+        !comment_text.contains("is not a valid issue number"),
+        "this exact phrase is GitHubAdapter::resolve()'s own distinct, non-network \
+         fast-fail message for a non-numeric reference key — seeing it here would mean \
+         the GitHub tracker was used instead of the configured Jira tracker; got \
+         comment body: {comment_text:?}"
+    );
+    let host_port = https_base_url
+        .strip_prefix("https://")
+        .expect("https_base_url must start with https://");
+    assert!(
+        comment_text.contains(host_port),
+        "the reported failure detail should embed the real target URL reqwest attempted \
+         to reach ({host_port}), proving a genuine network attempt was made against \
+         *this test's* configured Jira endpoint rather than a stubbed-out or GitHub \
+         fallback path; got comment body: {comment_text:?}"
+    );
+}
