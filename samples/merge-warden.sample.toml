@@ -25,6 +25,27 @@ required = true
 # If the label is not specified, no label will be applied.
 label_if_missing = "pr-issue: missing-work-item"
 
+# Opt-in live verification: when true, Merge Warden calls out to the configured issue
+# tracker (see below) to confirm the referenced work item actually exists AND is open,
+# rather than only checking that `pattern` matched some text in the PR description.
+# Defaults to false, which preserves today's syntactic-only behaviour exactly.
+verify_exists = false
+
+# Which issue tracker to verify against. Omit this table entirely (the default) to use
+# the GitHub tracker against this repository, with no additional configuration.
+#
+# Non-GitHub trackers require an operator-defined "tracker profile" in the SERVER's own
+# application configuration (never in this file — see samples/app-config.sample.toml) and
+# a pattern that matches that tracker's own reference format, not the GitHub-shaped
+# default above. See docs/user/how-to/configure-work-item-validation.md for full details
+# and docs/adr/ADR-007-issue-tracker-abstraction.md for why the operator/repository split
+# exists.
+#
+# [policies.pullRequests.workItem.tracker]
+# kind = "jira"                # or "github_repository", "azure_devops", "gitlab", "linear"
+# profile = "jira_support"      # must name a profile defined in the operator's application config
+# project_key = "PROJ"          # project-scoping identifier; field name depends on `kind`
+
 [policies.pullRequests.prSize]
 # Enable PR size checking and labeling
 enabled = false

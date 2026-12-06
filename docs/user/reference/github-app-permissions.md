@@ -18,7 +18,7 @@ on the GitHub App that Merge Warden uses. Create or update the app at
 | Checks | Read & Write | Create and update check runs on pull requests |
 | Commit statuses | Read | Read commit statuses to detect Renovate stability-days transitions |
 | Contents | Read | Read `.github/merge-warden.toml` from the default branch |
-| Issues | Read | Read issue metadata for milestone and project propagation (GitHub issues only) |
+| Issues | Read | Read issue metadata for milestone and project propagation (GitHub issues only), and to verify work item references when `verify_exists = true` with the (default) GitHub tracker |
 | Labels | Read & Write | Apply labels to pull requests; create fallback labels when none match |
 | Metadata | Read | Required by GitHub for all GitHub Apps (cannot be removed) |
 | Projects | Read & Write | Add pull requests to repository-level Projects v2 |
@@ -44,6 +44,16 @@ on the GitHub App that Merge Warden uses. Create or update the app at
 > Repositories owned by individual users (not organisations) cannot use the Projects v2
 > GraphQL API via GitHub App tokens, so `sync_project_from_issue` has no effect on
 > personal repositories.
+
+---
+
+## Non-GitHub issue tracker verification
+
+When `verify_exists = true` and a repository selects a non-GitHub tracker (Azure DevOps,
+Jira, GitLab, or Linear), Merge Warden does **not** use the GitHub App installation
+credential at all — no additional GitHub App permission is required. Instead, it uses the
+credential named by the operator-defined tracker profile's `auth_token_env`. See
+[Application configuration schema — tracker profiles](app-config.md#policiestracker_profilesname).
 
 ---
 

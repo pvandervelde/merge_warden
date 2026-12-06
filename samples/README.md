@@ -35,6 +35,12 @@ repositories the GitHub App installation can access). See
 [docs/user/how-to/configure-repository-scope.md](../docs/user/how-to/configure-repository-scope.md)
 for the allow-list and fail-closed "pause everything" examples.
 
+The file also includes commented-out `[policies.tracker_profiles.<name>]` examples —
+operator-only connections (`base_url`, `auth_token_env`) to non-GitHub issue trackers
+(Azure DevOps, Jira, GitLab, Linear), used when a repository sets `verify_exists = true`
+with a non-default tracker. See
+[docs/user/how-to/configure-work-item-validation.md](../docs/user/how-to/configure-work-item-validation.md).
+
 ---
 
 ## merge-warden.sample.toml — per-repository config

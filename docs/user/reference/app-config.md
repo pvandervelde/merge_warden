@@ -224,6 +224,80 @@ overridden by per-repo configs.
 
 ---
 
+## `[policies.tracker_profiles.<name>]`
+
+Optional. Defines named, operator-controlled connections to non-GitHub issue trackers,
+used when a repository's `.github/merge-warden.toml` sets
+`[policies.pullRequests.workItem.tracker]` with a matching `profile` name and
+`verify_exists = true`. See
+[Configure work item validation](../how-to/configure-work-item-validation.md#verifying-the-reference-actually-resolves-verify_exists).
+
+**This section is application-level only.** A repository or org policy file can never set
+`base_url` or `auth_token_env` directly — doing so would let a repository (or anyone whose
+config change merges) point Merge Warden's outbound request at an attacker-controlled host
+while also naming which environment variable to send as a credential to that host, which
+is strictly worse than SSRF. Repositories can only *select* a profile by name and supply
+project-scoping identifiers; see
+[Per-repository configuration schema — tracker](per-repo-config.md#policiespullrequestsworkitemtracker).
+
+Each profile is tagged by `kind`. The fields required depend on the kind:
+
+| `kind` | Fields | Description |
+| :--- | :--- | :--- |
+| `azure_devops` | `base_url`, `auth_token_env` | `base_url` is the Azure DevOps Services or Server URL (e.g. `https://dev.azure.com/my-collection` or an on-premises Server URL). |
+| `jira` | `base_url`, `auth_token_env` | `base_url` is the Jira Cloud or Jira Server/Data Center URL (e.g. `https://my-team.atlassian.net`). |
+| `gitlab` | `base_url`, `auth_token_env` | `base_url` is `https://gitlab.com` or a self-managed GitLab URL. |
+| `linear` | `auth_token_env` | No `base_url` — Linear is cloud-only and the adapter uses Linear's fixed API endpoint. |
+
+`auth_token_env` is the **name** of an environment variable the server process has
+access to — never the credential itself. Merge Warden reads the named environment
+variable's value at verification time. Consider naming these variables with a dedicated
+prefix (e.g. `MERGE_WARDEN_TRACKER_*`) so a tracker credential can never be confused, by
+name, with an unrelated secret such as the app's private key or webhook secret.
+
+**`base_url` must be `https://`.** This is validated eagerly for every profile when the
+server starts — not lazily the first time a repository's config names that profile. A
+profile with a non-`https://` `base_url` (or any other scheme, including no scheme at
+all) causes the server to log the problem and **exit without starting**, the same
+fail-closed behaviour as an invalid `default_title_pattern`/`default_work_item_pattern`.
+See
+[Set application-level defaults — startup validation](../how-to/set-app-level-defaults.md#startup-validation-of-tracker-profiles).
+
+**Example:**
+
+```toml
+[policies.tracker_profiles.jira_support]
+kind = "jira"
+base_url = "https://my-team.atlassian.net"
+auth_token_env = "MERGE_WARDEN_TRACKER_JIRA_TOKEN"
+
+[policies.tracker_profiles.ado_internal]
+kind = "azure_devops"
+base_url = "https://my-ado-server.internal.example.com"
+auth_token_env = "MERGE_WARDEN_TRACKER_ADO_PAT"
+
+[policies.tracker_profiles.company_linear]
+kind = "linear"
+auth_token_env = "MERGE_WARDEN_TRACKER_LINEAR_KEY"
+```
+
+A repository then selects one of these by name:
+
+```toml
+# .github/merge-warden.toml
+[policies.pullRequests.workItem.tracker]
+kind = "jira"
+profile = "jira_support"
+project_key = "PROJ"
+```
+
+**No GitHub App permission is required for non-GitHub trackers.** Verification against
+Azure DevOps, Jira, GitLab, or Linear uses the credential named by `auth_token_env`, not
+the GitHub App installation token. See
+[GitHub App permissions](github-app-permissions.md).
+
+---
+
 ## `[policies.repository_scope]`
 
 Optional. Restricts which repositories Merge Warden actively processes, independent of
@@ -317,6 +391,14 @@ users   = []
 enabled = false
 users   = []
 
+# Optional — tracker profiles for non-GitHub issue trackers. Only needed when a
+# repository sets verify_exists = true with a non-default tracker kind. Never
+# readable or settable from a repository's own .github/merge-warden.toml.
+# [policies.tracker_profiles.jira_support]
+# kind           = "jira"
+# base_url       = "https://my-team.atlassian.net"
+# auth_token_env = "MERGE_WARDEN_TRACKER_JIRA_TOKEN"
+
 # Optional — restrict which repositories Merge Warden actively processes.
 # Omit this section entirely to process every repository the GitHub App is
 # installed on (the pre-existing, backward-compatible behaviour).
@@ -330,6 +412,7 @@ users   = []
 ## Related
 
 - [Per-repository configuration schema](per-repo-config.md)
+- [Configure work item validation](../how-to/configure-work-item-validation.md)
 - [Set application-level defaults](../how-to/set-app-level-defaults.md)
 - [Configure repository scope filtering](../how-to/configure-repository-scope.md)
 - [Configuration precedence](../explanation/config-precedence.md)
