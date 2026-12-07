@@ -245,9 +245,18 @@ Each profile is tagged by `kind`. The fields required depend on the kind:
 | `kind` | Fields | Description |
 | :--- | :--- | :--- |
 | `azure_devops` | `base_url`, `auth_token_env` | `base_url` is the Azure DevOps Services or Server URL (e.g. `https://dev.azure.com/my-collection` or an on-premises Server URL). |
-| `jira` | `base_url`, `auth_token_env` | `base_url` is the Jira Cloud or Jira Server/Data Center URL (e.g. `https://my-team.atlassian.net`). |
+| `jira` | `base_url`, `auth_token_env` | `base_url` is the Jira Cloud or Jira Server/Data Center URL (e.g. `https://my-team.atlassian.net`). See the Jira auth limitation note below. |
 | `gitlab` | `base_url`, `auth_token_env` | `base_url` is `https://gitlab.com` or a self-managed GitLab URL. |
 | `linear` | `auth_token_env` | No `base_url` — Linear is cloud-only and the adapter uses Linear's fixed API endpoint. |
+
+**Jira auth limitation.** Merge Warden sends the Jira profile's token as
+`Authorization: Bearer <token>`. This matches Jira Server/Data Center's
+Personal Access Token auth, but **not** classic Jira Cloud REST API v3, which
+requires HTTP Basic auth with an `email:api_token` pair instead — there is no
+way to supply an email/username through this profile shape today. If your
+`base_url` points at an `atlassian.net` (Jira Cloud) tenant, verify your token
+actually authenticates against Bearer auth for your tenant before relying on
+`verify_exists = true`; Jira Server/Data Center deployments are unaffected.
 
 `auth_token_env` is the **name** of an environment variable the server process has
 access to — never the credential itself. Merge Warden reads the named environment
