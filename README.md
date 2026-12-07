@@ -9,7 +9,9 @@ automatically checks every pull request against rules you configure per reposito
 ## Features
 
 - **PR title validation** — enforces conventional commit format (or your own regex)
-- **Work-item references** — requires a linked issue in the PR description
+- **Work-item references** — requires a linked issue in the PR description; optionally
+  (`verify_exists`) verifies the reference actually exists and is open against GitHub,
+  Azure DevOps, Jira, GitLab, or Linear
 - **PR size labels** — automatically labels XS / S / M / L / XL / XXL by lines changed
 - **WIP detection** — blocks merge when the PR title or description contains WIP markers
 - **PR state labels** — applies a single label reflecting draft / in-review / approved state

@@ -34,4 +34,15 @@ ignore = [
     # pins jsonwebtoken ^10.3, which depends on elliptic-curve 0.13. No upgrade path without an upstream
     # github-bot-sdk release.
     "RUSTSEC-2026-0387",
+    # curve25519-dalek AVX-512 scalar-multiplication arithmetic bug — transitive via
+    # ed25519-dalek 2.2.0, pulled in by both github-bot-sdk -> jsonwebtoken 10.4.0 and
+    # queue-runtime -> async-nats -> nkeys 0.4.5. The fix (curve25519-dalek >= 5.1.0) requires
+    # ed25519-dalek >= 3.0.0, but jsonwebtoken 10.4.0 pins `ed25519-dalek = "^2.1.1"`, so no
+    # upgrade path exists without an upstream jsonwebtoken (or github-bot-sdk) release. This
+    # application's own GitHub App JWT signing exclusively uses RS256 (confirmed:
+    # github_bot_sdk::auth::jwt::RS256JwtGenerator), never EdDSA, so jsonwebtoken's
+    # ed25519-dalek code path is not exercised by that dependent; nkeys' own use of
+    # curve25519-dalek for NATS auth is not similarly confirmed unreachable and should be
+    # revisited once an upstream fix is available.
+    "RUSTSEC-2026-0620",
 ]

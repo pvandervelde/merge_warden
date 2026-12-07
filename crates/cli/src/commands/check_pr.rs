@@ -35,6 +35,10 @@ use crate::errors::CliError;
 
 use super::auth::KEY_RING_WEB_HOOK_SECRET;
 
+#[cfg(test)]
+#[path = "check_pr_tests.rs"]
+mod tests;
+
 /// Application state for the PR checking functionality
 pub struct AppState {
     /// Webhook receiver: validates HMAC-SHA256 signatures and dispatches events
@@ -169,6 +173,12 @@ impl WebhookHandler for MergeWardenWebhookHandler {
                 Box::new(e) as Box<dyn std::error::Error + Send + Sync>
             })?;
 
+        // Clone the installation client before it is consumed by
+        // `GitHubProvider::new`, so the same installation-scoped credential
+        // can also back the GitHub issue-tracker provider below. The clone
+        // is cheap: `InstallationClient` wraps an `Arc<GitHubClient>`.
+        let tracker_installation_client = installation_client.clone();
+
         let provider = GitHubProvider::new(installation_client);
         // Clone before moving — cheap Arc-backed clone of InstallationClient.
         let issue_provider = provider.clone();
@@ -212,8 +222,15 @@ impl WebhookHandler for MergeWardenWebhookHandler {
             }
         };
 
+        let github_tracker_provider = merge_warden_issue_trackers::github::GitHubAdapter::new(
+            tracker_installation_client,
+            repo_owner,
+            repo_name,
+        );
+
         let warden = MergeWarden::with_config(provider, validation_config)
-            .with_issue_provider(Box::new(issue_provider));
+            .with_issue_provider(Box::new(issue_provider))
+            .with_github_tracker_provider(Box::new(github_tracker_provider));
 
         info!(
             message = "Processing pull request",

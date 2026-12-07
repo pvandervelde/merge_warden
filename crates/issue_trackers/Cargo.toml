@@ -1,0 +1,88 @@
+[package]
+authors.workspace = true
+description = "Tracker-agnostic types and the IssueTrackerProvider port trait backing pluggable work-item reference verification (ADR-007)"
+edition = "2021"
+license-file.workspace = true
+name = "merge_warden_issue_trackers"
+version.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+# The `github` adapter (Task 7.0, issue-tracker.md §1/§4/§5) talks to GitHub
+# exclusively through this SDK's `InstallationClient` — the same App
+# installation credential `crates/developer_platforms` already uses, reused
+# here rather than this crate rolling its own GitHub REST client. Pinned at
+# the workspace-wide version (0.2.1); see `src/github.rs` for the exact
+# `ApiError` → `IssueTrackerError`/`WorkItemResolution` mapping and the
+# documented SDK limitation (no way to inject a custom `reqwest::Client`,
+# meaning this adapter cannot independently enforce issue-tracker.md §6
+# points 2/5 the way `src/http.rs` does for the other adapters).
+github-bot-sdk = { workspace = true }
+# Hardened outbound HTTP client for the four non-GitHub adapters (Task 9) and
+# partially the GitHub adapter (Task 7, points 2/4/5 only) — see
+# `src/http.rs` (Task 5.0, issue-tracker.md §6).
+#
+# `default-features = false` cannot be overridden here: the workspace-level
+# `reqwest` entry (root `Cargo.toml`) declares no table (bare version
+# string), which fixes `default-features = true` for every member — Cargo
+# only allows a member to override a workspace dependency's
+# `default-features` under the (not-yet-adopted-by-this-workspace) edition
+# 2024 / newer-Cargo rules. Deliberately using `reqwest`'s default feature
+# set (which includes a TLS backend — needed for `https_only` and for any
+# adapter to actually reach an `https://` tracker at all) rather than fighting
+# that constraint; no other crate in this workspace pins a non-default
+# `reqwest` feature set today either.
+reqwest = { workspace = true }
+serde = { workspace = true }
+# Parses the Azure DevOps work-item/work-item-type JSON response bodies
+# (Task 9.1, `src/azure_devops.rs`) — the first adapter in this crate to
+# deserialize a tracker response body itself (the `github` adapter instead
+# relies on `github-bot-sdk`'s own typed responses). Workspace-pinned,
+# matching every other dependency in this file.
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# Real (non-dev) dependency as of Task 5.0: `http.rs`'s default DNS resolver
+# (`SystemResolver`, wrapped by `HardenedResolver`) performs OS-level lookups
+# via `tokio::net::lookup_host` ("net" feature) — `reqwest`'s own built-in
+# resolver (`gai::GaiResolver`) is a private implementation detail of the
+# `reqwest` crate and cannot be named/wrapped from outside it. "time" backs
+# the explicit outer `tokio::time::timeout` wrapped around the
+# response-streaming loop as defense-in-depth (belt-and-braces alongside
+# `ClientBuilder::timeout`). `dev-dependencies` below still pulls `full` for
+# the test-only raw-socket double and `#[tokio::test]`.
+tokio = { workspace = true, features = ["net", "time"] }
+# `TrackerProfile::validate`/`build_hardened_client` (`src/config.rs`,
+# `src/http.rs`) parse `base_url` to detect an IP-literal host (as opposed to
+# a hostname) so `is_blocked_address` can be applied directly — an IP literal
+# is never resolved by `HardenedResolver`, since there is no DNS lookup to
+# intercept, which would otherwise let an IP-literal `base_url` bypass §6
+# point 3 entirely. Already present transitively (pinned to the same `2.5.9`
+# resolved version) via `reqwest`; made direct rather than relying on
+# `reqwest::Url` to re-export the `Host` type it does not expose publicly.
+url = "=2.5.9"
+
+[dev-dependencies]
+# Test-only re-computation of the `Basic base64(":" + pat)` Authorization
+# header value (`azure_devops_tests.rs`, Task 9.1) — proves
+# `AzureDevOpsAdapter::resolve` actually sends the PAT as the Basic-auth
+# *password* with an *empty username*, rather than merely asserting "some
+# Authorization header was present." Not a production dependency: the
+# adapter itself never hand-encodes this header — it hands the PAT to
+# `reqwest::RequestBuilder::basic_auth`, which performs the encoding
+# internally. Pinned to the exact version already present in this
+# workspace's lockfile (transitively, via other crates' own `base64`
+# dependency) so this addition does not shift any other crate's resolved
+# version.
+base64 = "=0.22.1"
+# `AuthenticationProvider` test double construction needs timestamps for
+# `JsonWebToken`/`InstallationToken` expiry fields (`github_tests.rs`),
+# mirroring `crates/developer_platforms`'s own test double.
+chrono = { workspace = true }
+proptest = "=1.12.0"
+tokio = { workspace = true, features = ["full"] }
+toml = { workspace = true }
+# Declarative mock HTTP server for the `github`/`azure_devops` adapters'
+# contract tests (`github_tests.rs`, `azure_devops_tests.rs`) — pinned at the
+# exact version already used by `crates/developer_platforms` (`=0.6.5`) so
+# both crates stay in lockstep.
+wiremock = "=0.6.5"

@@ -227,6 +227,19 @@ rather than relying on review discipline to keep them apart.
     outage fails the work-item check for every PR relying on it until the
     tracker recovers or an operator disables `verify_exists`. There is no
     neutral/pass-through fallback.
+- **Known follow-ups (tracked, non-blocking):**
+  - `core::tracker_provider`'s `tracker_identity`/`profile_base_url` helpers
+    currently match every `TrackerKind`/`TrackerProfile` variant by name,
+    which means adding a sixth tracker still requires a `core` change —
+    contradicting this ADR's own "forbids `core` branching on tracker kind"
+    consequence above. Flagged during review of the initial five-tracker
+    implementation (#384); tracked in
+    [#387](https://github.com/pvandervelde/merge_warden/issues/387).
+  - The CLI binary's config loader does not yet call the same regex/
+    tracker-profile startup validators the server binary does, so the two
+    binaries' fail-closed guarantees are inconsistent. Pre-dates the initial
+    five-tracker implementation; tracked in
+    [#388](https://github.com/pvandervelde/merge_warden/issues/388).
 
 ## Alternatives considered
 

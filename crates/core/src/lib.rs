@@ -96,8 +96,22 @@ use errors::MergeWardenError;
 use serde::Deserialize;
 use tracing::{debug, error, info, instrument, warn};
 
+use tracker_provider::OpaqueGitHubTrackerProvider;
+
+/// Tracker-agnostic issue-tracker abstraction (ADR-007), re-exported from
+/// `merge_warden_issue_trackers`.
+pub mod issue_tracking;
+
 pub mod labels;
 pub mod size;
+
+/// Tracker-provider factory dispatch, the per-event reference-count cap, and
+/// the `MergeWarden`-side GitHub-default-provider plumbing (Task 8.0 of the
+/// issue-tracker abstraction, ADR-007 /
+/// `docs/spec/interfaces/issue-tracker.md` §7/§10). See that module's own doc
+/// comment for why `core` never constructs a concrete GitHub adapter itself.
+pub mod tracker_provider;
+
 pub mod validation_result;
 
 #[cfg(test)]
@@ -259,6 +273,21 @@ pub struct MergeWarden<P: PullRequestProvider + std::fmt::Debug> {
     /// skipped regardless of the `issue_propagation` config flags.
     issue_provider: Option<Box<dyn IssueMetadataProvider>>,
 
+    /// The pre-built default GitHub `IssueTrackerProvider` for this instance,
+    /// used when `self.config.tracker` resolves to `TrackerKind::GitHub`
+    /// (`verify_exists`, ADR-007). `None` until
+    /// [`Self::with_github_tracker_provider`] is called — set at most once,
+    /// by whoever constructs this `MergeWarden` (identical trust-boundary
+    /// shape to `issue_provider` above), because each instance is already
+    /// scoped to one repository/PR context for its whole lifetime. See
+    /// [`tracker_provider::resolve_tracker_provider`] for why `core` never
+    /// constructs a `GitHubAdapter` directly, and
+    /// [`OpaqueGitHubTrackerProvider`] for why this field is not simply
+    /// `Option<Box<dyn IssueTrackerProvider>>` (that trait has no `Debug`
+    /// supertrait, unlike `IssueMetadataProvider`, which would otherwise
+    /// break this struct's `#[derive(Debug)]`).
+    github_tracker_provider: Option<OpaqueGitHubTrackerProvider>,
+
     /// Recipient for validation-duration and bypass-activation metrics.
     /// Defaults to [`NoopMetricsRecorder`]; see [`Self::with_metrics_recorder`].
     metrics_recorder: Arc<dyn MetricsRecorder>,
@@ -278,6 +307,50 @@ fn config_error_comment_body(field_name: &str, config_error: &str) -> String {
          and could not be evaluated: {config_error}. A repository maintainer \
          must correct this pattern before this check can run."
     )
+}
+
+/// Renders the dedicated comment body for a `verify_exists = true` work-item
+/// resolution failure (Task 10, ADR-007 point 8).
+///
+/// Each of the five [`checks::WorkItemOutcome`] variants renders a distinct
+/// message, textually distinguishable from each other and from both the
+/// ordinary missing-reference body and [`config_error_comment_body`]'s body
+/// — required so a PR author (and any text-based test assertion) can tell,
+/// from the comment alone, which of the five failure modes occurred.
+fn work_item_outcome_comment_body(outcome: &checks::WorkItemOutcome) -> String {
+    match outcome {
+        checks::WorkItemOutcome::Closed => {
+            "⚠️ The referenced work item exists but is **closed**. Reference an \
+             open work item, or reopen the existing one, before this PR can be merged."
+                .to_string()
+        }
+        checks::WorkItemOutcome::NotFound => {
+            "⚠️ The referenced work item **could not be found** on the configured \
+             issue tracker. Double-check the reference and the tracker configuration."
+                .to_string()
+        }
+        checks::WorkItemOutcome::TrackerUnreachable(detail) => {
+            format!(
+                "⚠️ The configured issue tracker **could not be reached** while \
+                 verifying the work item reference: {detail}. This may be a \
+                 transient problem — try again shortly."
+            )
+        }
+        checks::WorkItemOutcome::AuthenticationFailed(detail) => {
+            format!(
+                "⚠️ The configured issue tracker **rejected the credential** used \
+                 to verify the work item reference: {detail}. A repository \
+                 maintainer must correct the tracker credential/configuration."
+            )
+        }
+        checks::WorkItemOutcome::ConfigurationInvalid(detail) => {
+            format!(
+                "⚠️ The configured work-item **tracker configuration is invalid** \
+                 and could not be evaluated: {detail}. A repository maintainer \
+                 must correct this configuration before this check can run."
+            )
+        }
+    }
 }
 
 impl<P: PullRequestProvider + ConfigFetcher + std::fmt::Debug> MergeWarden<P> {
@@ -312,12 +385,24 @@ impl<P: PullRequestProvider + ConfigFetcher + std::fmt::Debug> MergeWarden<P> {
     /// # Arguments
     ///
     /// * `pr` - The pull request to check
+    /// * `repo_owner` - Owner of the repository the PR lives in (needed only
+    ///   to derive the tracker-resolution-cache identity for a bare
+    ///   `TrackerConfig::GitHub` selection; see
+    ///   `checks::check_work_item_reference`'s own doc comment).
+    /// * `repo_name` - Name of the repository the PR lives in. See `repo_owner`.
     ///
     /// # Returns
     ///
-    /// A `ValidationResult` containing validation status and bypass information
+    /// A `checks::WorkItemValidationResult` containing validation status,
+    /// bypass information, and (when `verify_exists = true` and resolution
+    /// failed) a structured [`checks::WorkItemOutcome`].
     #[instrument(fields(rule_name = "work_item"))]
-    fn check_work_item_reference(&self, pr: &PullRequest) -> validation_result::ValidationResult {
+    async fn check_work_item_reference(
+        &self,
+        pr: &PullRequest,
+        repo_owner: &str,
+        repo_name: &str,
+    ) -> checks::WorkItemValidationResult {
         debug!(
             pull_request = pr.number,
             "Checking work item reference in PR description"
@@ -326,7 +411,11 @@ impl<P: PullRequestProvider + ConfigFetcher + std::fmt::Debug> MergeWarden<P> {
             pr,
             self.config.bypass_rules.work_item_convention(),
             &self.config,
+            repo_owner,
+            repo_name,
+            self.github_tracker_provider.as_ref().map(|p| p.0.as_ref()),
         )
+        .await
     }
 
     /// Checks the size of the PR based on file changes.
@@ -1023,6 +1112,7 @@ Please update the PR title to match the conventional commit message guidelines."
     /// * `repo_name` - The name of the repository
     /// * `pr` - The pull request to validate
     /// * `validation_result` - The result of work item validation including bypass information
+    ///   and, when `verify_exists = true` resolution failed, a structured [`checks::WorkItemOutcome`]
     ///
     /// # Returns
     ///
@@ -1033,7 +1123,7 @@ Please update the PR title to match the conventional commit message guidelines."
         repo_owner: &str,
         repo_name: &str,
         pr: &PullRequest,
-        validation_result: &validation_result::ValidationResult,
+        validation_result: &checks::WorkItemValidationResult,
     ) -> String {
         info!(
             repository_owner = repo_owner,
@@ -1128,14 +1218,21 @@ Please update the PR title to match the conventional commit message guidelines."
                 .map(|c| (c.id, c.body.clone()))
                 .collect();
 
-            let comment_text = if let Some(config_error) = validation_result.config_error.as_ref() {
-                // ADR-006: the configured `work_item_reference_pattern` itself is
-                // broken (too long or uncompilable) — a configuration problem, not
-                // a "no reference found" content problem, so it gets a dedicated
-                // message instead of the ordinary missing-reference body.
-                config_error_comment_body("work_item_reference_pattern", config_error)
-            } else {
-                r#"
+            let comment_text =
+                if let Some(config_error) = validation_result.validation.config_error.as_ref() {
+                    // ADR-006: the configured `work_item_reference_pattern` itself is
+                    // broken (too long or uncompilable) — a configuration problem, not
+                    // a "no reference found" content problem, so it gets a dedicated
+                    // message instead of the ordinary missing-reference body.
+                    config_error_comment_body("work_item_reference_pattern", config_error)
+                } else if let Some(outcome) = validation_result.outcome.as_ref() {
+                    // Task 10 (ADR-007 point 8): `verify_exists = true` resolution
+                    // failed for a reason distinct from "no reference text found at
+                    // all" — render one of the five textually-distinguishable
+                    // bodies instead of the ordinary missing-reference wording.
+                    work_item_outcome_comment_body(outcome)
+                } else {
+                    r#"
 The pull request body needs improvement:
 
 The PR body is missing a valid work item reference.
@@ -1150,8 +1247,8 @@ The PR body is missing a valid work item reference.
     * relates to #7890
 
 Please update the PR body to include a valid work item reference."#
-                    .to_string()
-            };
+                        .to_string()
+                };
             let comment = format!(
                 "{prefix}{text}",
                 prefix = WORK_ITEM_COMMENT_MARKER,
@@ -1929,6 +2026,7 @@ Please update the PR body to include a valid work item reference."#
             provider,
             config: CurrentPullRequestValidationConfiguration::default(),
             issue_provider: None,
+            github_tracker_provider: None,
             metrics_recorder: Arc::new(NoopMetricsRecorder),
         }
     }
@@ -2522,9 +2620,13 @@ Please update the PR body to include a valid work item reference."#
 
         // Check that the PR body has a reference to a work item if enabled
         let work_item_result = if self.config.enforce_work_item_references {
-            self.check_work_item_reference(&pr)
+            self.check_work_item_reference(&pr, repo_owner, repo_name)
+                .await
         } else {
-            validation_result::ValidationResult::valid()
+            checks::WorkItemValidationResult {
+                validation: validation_result::ValidationResult::valid(),
+                outcome: None,
+            }
         };
 
         // Fetch PR files unconditionally — needed for both size analysis and config
@@ -3017,6 +3119,7 @@ Please update the PR body to include a valid work item reference."#
             provider,
             config,
             issue_provider: None,
+            github_tracker_provider: None,
             metrics_recorder: Arc::new(NoopMetricsRecorder),
         }
     }
@@ -3042,6 +3145,58 @@ Please update the PR body to include a valid work item reference."#
     /// [`propagate_issue_metadata`]: MergeWarden::propagate_issue_metadata
     pub fn with_issue_provider(mut self, provider: Box<dyn IssueMetadataProvider>) -> Self {
         self.issue_provider = Some(provider);
+        self
+    }
+
+    /// Attaches the default GitHub [`IssueTrackerProvider`](merge_warden_issue_trackers::IssueTrackerProvider)
+    /// used when `self.config.tracker` resolves to `TrackerKind::GitHub`
+    /// (Task 8.1, ADR-007 `verify_exists`).
+    ///
+    /// # Why a builder method rather than `core` constructing the adapter
+    ///
+    /// `core` must never import a concrete tracker SDK type
+    /// (`docs/spec/interfaces/issue-tracker.md` §7's dependency map; see the
+    /// binding precedent `with_issue_provider` above, which this method
+    /// deliberately mirrors). The `github` adapter needs a live
+    /// `github_bot_sdk::InstallationClient` to do anything —
+    /// `merge_warden_issue_trackers::github::GitHubAdapter` is the only type
+    /// that can construct one correctly, and only the caller that already
+    /// holds that client (the same caller that already calls
+    /// `merge_warden_issue_trackers::github::select_github_adapter` today)
+    /// can build it. That caller calls this method once, after constructing
+    /// the adapter itself, exactly the way `with_issue_provider` is already
+    /// used for `IssueMetadataProvider`.
+    ///
+    /// # Why "once per instance" rather than a factory closure
+    ///
+    /// A `MergeWarden` instance is already scoped to a single repository/PR
+    /// context for its entire lifetime (`process_pull_request` is called
+    /// against the same `repo_owner`/`repo_name` every time for a given
+    /// instance in practice), so the GitHub-default `(owner, repo)` pair
+    /// never changes mid-instance. A pre-built provider, set once, is
+    /// therefore sufficient — there is no need for `core` to hold a
+    /// closure/factory trait object it would invoke later with fresh
+    /// arguments, which would add an abstraction this call site never
+    /// exercises differently. See
+    /// [`tracker_provider::resolve_tracker_provider`] for how this stored
+    /// provider is combined with
+    /// [`merge_warden_issue_trackers::factory::build_non_github_provider`]
+    /// to resolve the correct provider for an arbitrary `TrackerConfig`.
+    ///
+    /// # Arguments
+    ///
+    /// * `provider` - A boxed `IssueTrackerProvider` already configured for
+    ///   the PR's own repository (or a `TrackerConfig::GitHubRepository`
+    ///   override), via `select_github_adapter`.
+    ///
+    /// # Returns
+    ///
+    /// The updated `MergeWarden` instance (builder pattern).
+    pub fn with_github_tracker_provider(
+        mut self,
+        provider: Box<dyn merge_warden_issue_trackers::IssueTrackerProvider>,
+    ) -> Self {
+        self.github_tracker_provider = Some(OpaqueGitHubTrackerProvider(provider));
         self
     }
 

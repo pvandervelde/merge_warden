@@ -1,5 +1,5 @@
 use crate::{
-    checks::TitleValidationResult,
+    checks::{TitleValidationResult, WorkItemOutcome, WorkItemValidationResult},
     config::{
         sanitize_config_error_detail, BrokenRepoConfigBehaviour, BrokenRepoConfigNotice,
         BypassRule, BypassRules, ChangeTypeLabelConfig, ConventionalCommitMappings,
@@ -516,6 +516,12 @@ struct MockGitProvider {
     labels: Arc<Mutex<Vec<Label>>>,
     comments: Arc<Mutex<Vec<Comment>>>,
     check_status_updates: Arc<Mutex<Vec<CheckStatusUpdate>>>,
+    /// Number of times `delete_comment` has been invoked. Used to
+    /// distinguish a true no-op (identical comment body, nothing deleted or
+    /// reposted) from a delete-then-repost that happens to land on the same
+    /// final body/count -- see
+    /// `test_work_item_outcome_comment_true_no_op_never_deletes_when_unchanged`.
+    delete_comment_calls: Arc<Mutex<usize>>,
 }
 
 impl MockGitProvider {
@@ -525,7 +531,12 @@ impl MockGitProvider {
             labels: Arc::new(Mutex::new(Vec::new())),
             comments: Arc::new(Mutex::new(Vec::new())),
             check_status_updates: Arc::new(Mutex::new(Vec::new())),
+            delete_comment_calls: Arc::new(Mutex::new(0)),
         }
+    }
+
+    fn get_delete_comment_calls(&self) -> usize {
+        *self.delete_comment_calls.lock().unwrap()
     }
 
     fn set_pull_request(&self, pr: PullRequest) {
@@ -590,6 +601,7 @@ impl PullRequestProvider for MockGitProvider {
         _repo_name: &str,
         comment_id: u64,
     ) -> Result<(), Error> {
+        *self.delete_comment_calls.lock().unwrap() += 1;
         let mut comments = self.comments.lock().unwrap();
         comments.retain(|c| c.id != comment_id);
         Ok(())
@@ -1457,7 +1469,10 @@ async fn test_handle_work_item_validation_missing_to_present() {
     };
 
     // Handle work item validation with valid work item reference
-    let validation_result = ValidationResult::valid();
+    let validation_result = WorkItemValidationResult {
+        validation: ValidationResult::valid(),
+        outcome: None,
+    };
     warden
         .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
         .await;
@@ -6546,5 +6561,681 @@ async fn test_process_pull_request_both_patterns_broken_both_checks_fail_indepen
             .iter()
             .any(|c| c.body.contains(WORK_ITEM_COMMENT_MARKER)),
         "a distinct work-item config-error comment must still be posted"
+    );
+}
+
+// ============================================================================
+// Task 10 — `verify_exists = true`: integration-level tests driving
+// `MergeWarden`/`process_pull_request` (ADR-007, issue-tracker.md §9/§10).
+//
+// `check_tests.rs` already exercises `checks::check_work_item_reference`
+// itself exhaustively (bypass/config_error/fail-closed ordering, extraction,
+// the per-event cap, the resolution cache, and the full aggregation-rule
+// matrix). This section covers what is specific to the `MergeWarden`
+// integration layer:
+// - the five new `communicate_pr_work_item_validity_status` message bodies,
+//   and their pairwise textual distinctness from each other AND the two
+//   pre-existing bodies;
+// - the pre-existing side-effect reconciliation (label/comment) extending
+//   correctly to the new outcome path;
+// - Task 10.6's own mandated reachability test: driving a full,
+//   PR-shaped event through `process_pull_request` with `verify_exists =
+//   true` and observing the configured tracker provider actually being
+//   called.
+// ============================================================================
+
+/// Canned [`IssueTrackerProvider::resolve`] outcome for
+/// [`EndToEndTrackerProvider`]. A separate, local copy of the same shape
+/// used in `check_tests.rs`'s `ScriptedTrackerProvider` -- deliberately not
+/// shared across files (same precedent as `tracker_provider_tests.rs`'s own
+/// `CountingProvider`).
+///
+/// `NotFound` (added for Task 11.4) is used to simulate an unreachable
+/// cross-project target (a repository the installation cannot see 404s the
+/// same way a non-existent issue does, per `GitHubAdapter::resolve`'s own
+/// doc comment) -- this must map to `Ok(WorkItemResolution::NotFound)`, the
+/// same `Ok` path a merely-nonexistent issue takes, never an `Err`.
+#[derive(Clone)]
+enum E2eScriptedOutcome {
+    Open,
+    Closed,
+    NotFound,
+}
+
+impl E2eScriptedOutcome {
+    fn into_result(
+        self,
+    ) -> Result<crate::issue_tracking::WorkItemResolution, crate::issue_tracking::IssueTrackerError>
+    {
+        use crate::issue_tracking::{WorkItemResolution, WorkItemState};
+        match self {
+            E2eScriptedOutcome::Open => Ok(WorkItemResolution::Found {
+                state: WorkItemState::Open,
+            }),
+            E2eScriptedOutcome::Closed => Ok(WorkItemResolution::Found {
+                state: WorkItemState::Closed,
+            }),
+            E2eScriptedOutcome::NotFound => Ok(WorkItemResolution::NotFound),
+        }
+    }
+}
+
+/// A minimal, call-recording [`IssueTrackerProvider`][crate::issue_tracking::IssueTrackerProvider]
+/// test double used ONLY for Task 10.6's end-to-end reachability test:
+/// `MergeWarden::with_github_tracker_provider` takes ownership (`Box<dyn
+/// IssueTrackerProvider>`), so [`Self::calls_handle`] must be called BEFORE
+/// boxing, to retain an externally-observable handle on the call log.
+///
+/// `full_calls` (added for Task 11.4) records the COMPLETE
+/// `WorkItemReference` passed to each `resolve()` call, not just its `key`
+/// -- needed to prove `cross_project` actually reaches this boundary
+/// populated, which `calls`/`calls_handle` alone cannot show.
+struct EndToEndTrackerProvider {
+    outcome: E2eScriptedOutcome,
+    calls: Arc<Mutex<Vec<String>>>,
+    full_calls: Arc<Mutex<Vec<crate::issue_tracking::WorkItemReference>>>,
+}
+
+impl EndToEndTrackerProvider {
+    fn new(outcome: E2eScriptedOutcome) -> Self {
+        Self {
+            outcome,
+            calls: Arc::new(Mutex::new(Vec::new())),
+            full_calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Clones the shared call-log handle. Must be called before this
+    /// provider is boxed and handed to `with_github_tracker_provider`.
+    fn calls_handle(&self) -> Arc<Mutex<Vec<String>>> {
+        self.calls.clone()
+    }
+
+    /// Clones the shared full-reference call-log handle (Task 11.4). Must
+    /// be called before this provider is boxed and handed to
+    /// `with_github_tracker_provider`.
+    fn full_calls_handle(&self) -> Arc<Mutex<Vec<crate::issue_tracking::WorkItemReference>>> {
+        self.full_calls.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::issue_tracking::IssueTrackerProvider for EndToEndTrackerProvider {
+    async fn resolve(
+        &self,
+        reference: &crate::issue_tracking::WorkItemReference,
+    ) -> Result<crate::issue_tracking::WorkItemResolution, crate::issue_tracking::IssueTrackerError>
+    {
+        self.calls.lock().unwrap().push(reference.key.clone());
+        self.full_calls.lock().unwrap().push(reference.clone());
+        self.outcome.clone().into_result()
+    }
+
+    fn kind(&self) -> crate::issue_tracking::TrackerKind {
+        crate::issue_tracking::TrackerKind::GitHub
+    }
+}
+
+fn verify_exists_e2e_config() -> CurrentPullRequestValidationConfiguration {
+    CurrentPullRequestValidationConfiguration {
+        verify_exists: true,
+        tracker: crate::issue_tracking::TrackerConfig::GitHub,
+        ..Default::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 10.6 — end-to-end reachability through `process_pull_request`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_true_reaches_injected_tracker_provider() {
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("Fixes #9001".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::Open);
+    let tracker_calls = fake_tracker.calls_handle();
+
+    let warden = MergeWarden::with_config(provider, verify_exists_e2e_config())
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tracker_calls.lock().unwrap().as_slice(),
+        ["9001".to_string()].as_slice(),
+        "a full PR-shaped event with verify_exists=true must reach the \
+         configured tracker provider's resolve() exactly once, with the \
+         extracted reference key stripped to its BARE numeral -- NOT the \
+         verbatim '#9001' matched text. (Task 12 bug-fix correction: the \
+         pre-fix implementation left the '#' prefix intact here, which is \
+         itself the bug under test -- a real GitHubAdapter::resolve would \
+         fail '#9001'.parse::<u64>() and never make an HTTP call at all.)"
+    );
+    assert!(
+        result.work_item_referenced,
+        "an Open resolution reached end-to-end must mark the PR as having a \
+         valid work item reference"
+    );
+}
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_true_closed_reference_fails_end_to_end() {
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("Fixes #9002".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::Closed);
+    let tracker_calls = fake_tracker.calls_handle();
+
+    let warden = MergeWarden::with_config(provider, verify_exists_e2e_config())
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert_eq!(tracker_calls.lock().unwrap().len(), 1);
+    assert!(
+        !result.work_item_referenced,
+        "a Closed resolution reached end-to-end must fail the work-item check"
+    );
+
+    let comments = warden.provider.get_comments();
+    assert!(
+        comments.iter().any(|c| {
+            c.body.contains(WORK_ITEM_COMMENT_MARKER) && c.body.to_lowercase().contains("closed")
+        }),
+        "the posted comment must name the Closed outcome specifically, got: {:?}",
+        comments
+    );
+}
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_false_default_never_reaches_injected_provider() {
+    // Defense in depth at the full-pipeline level: even though
+    // `verify_exists` defaults to `false`, explicitly assert the injected
+    // provider is never consulted when driven through the complete
+    // `process_pull_request` event path, not just the unit-level
+    // `check_work_item_reference` call.
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("Fixes #9003".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::Open);
+    let tracker_calls = fake_tracker.calls_handle();
+
+    let config = CurrentPullRequestValidationConfiguration {
+        verify_exists: false, // the default, asserted explicitly
+        tracker: crate::issue_tracking::TrackerConfig::GitHub,
+        ..Default::default()
+    };
+    let warden = MergeWarden::with_config(provider, config)
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert!(result.work_item_referenced);
+    assert_eq!(
+        tracker_calls.lock().unwrap().len(),
+        0,
+        "verify_exists=false must never reach the injected tracker provider, \
+         even through the full process_pull_request pipeline"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 11.4 — cross-project reference resolution precedence, end to end
+// through `process_pull_request` -> `check_work_item_reference` ->
+// `extract_work_item_references` -> `resolve_and_aggregate_references` ->
+// the injected tracker provider's `resolve()`.
+//
+// Task 11's KNOWN GAP (pre-fix): `extract_work_item_references` always
+// built `WorkItemReference { cross_project: None, .. }`, taking the
+// matched text VERBATIM as `key` even for an `owner/repo#N`- or
+// full-URL-shaped reference. These tests are written against the FIXED
+// contract (Task 11.2) and are expected to fail (RED) until that fix lands
+// -- the `cross_project` precedence rule ITSELF (an explicit hint always
+// overriding a configured `GitHubRepository` target) is already
+// implemented and unit-tested inside `GitHubAdapter::resolve` (Task 7);
+// what these tests newly prove is that a REAL, populated `cross_project`
+// value actually reaches that boundary through the full extraction +
+// dispatch pipeline, which was impossible to observe before this fix
+// (every reference reaching a provider always carried `cross_project:
+// None`, regardless of what the PR body said).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_true_explicit_cross_project_reference_overrides_configured_github_repository_target(
+) {
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("fixes other-org/other-repo#9004".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::Open);
+    let tracker_calls = fake_tracker.calls_handle();
+    let full_calls = fake_tracker.full_calls_handle();
+
+    // The configured tracker target is a DIFFERENT repository than the one
+    // named explicitly in the PR body -- ADR-007 decision point 4's
+    // "unconditional, never configurable" precedence means the explicit
+    // `other-org/other-repo` reference must win, not this configured
+    // target.
+    let config = CurrentPullRequestValidationConfiguration {
+        verify_exists: true,
+        tracker: crate::issue_tracking::TrackerConfig::GitHubRepository {
+            owner: "configured-org".to_string(),
+            repo: "configured-repo".to_string(),
+        },
+        work_item_reference_pattern: WORK_ITEM_REGEX.to_string(),
+        ..Default::default()
+    };
+    let warden = MergeWarden::with_config(provider, config)
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert!(
+        result.work_item_referenced,
+        "the scripted Open outcome must pass the check end to end"
+    );
+    assert_eq!(
+        tracker_calls.lock().unwrap().as_slice(),
+        ["9004".to_string()].as_slice(),
+        "the extracted key reaching resolve() must be the BARE issue \
+         number, not the verbatim 'other-org/other-repo#9004' matched text"
+    );
+    assert_eq!(
+        full_calls.lock().unwrap().as_slice(),
+        [crate::issue_tracking::WorkItemReference {
+            key: "9004".to_string(),
+            cross_project: Some(crate::issue_tracking::CrossProjectHint {
+                project: "other-org/other-repo".to_string(),
+            }),
+        }]
+        .as_slice(),
+        "the reference reaching resolve() must carry cross_project: \
+         Some(\"other-org/other-repo\") -- an explicit reference in the PR \
+         body, regardless of the configured GitHubRepository target"
+    );
+}
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_true_github_repository_target_used_when_no_explicit_cross_project_present(
+) {
+    // Companion to the override test above: when the PR body carries NO
+    // explicit cross-project prefix at all, the extracted reference must
+    // carry `cross_project: None` -- letting whichever target the adapter
+    // was constructed with (the configured `GitHubRepository` override, in
+    // production) apply by default. This re-confirms, at the
+    // extraction+pipeline level, the "GitHubRepository target used when
+    // text carries no explicit prefix" behaviour already covered at the
+    // `GitHubAdapter` unit level (Task 7).
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("fixes #9005".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::Open);
+    let full_calls = fake_tracker.full_calls_handle();
+
+    let config = CurrentPullRequestValidationConfiguration {
+        verify_exists: true,
+        tracker: crate::issue_tracking::TrackerConfig::GitHubRepository {
+            owner: "configured-org".to_string(),
+            repo: "configured-repo".to_string(),
+        },
+        work_item_reference_pattern: WORK_ITEM_REGEX.to_string(),
+        ..Default::default()
+    };
+    let warden = MergeWarden::with_config(provider, config)
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert!(result.work_item_referenced);
+    assert_eq!(
+        full_calls.lock().unwrap().as_slice(),
+        [crate::issue_tracking::WorkItemReference {
+            key: "9005".to_string(),
+            cross_project: None,
+        }]
+        .as_slice(),
+        "a plain #NNN reference must never synthesise a cross_project hint \
+         -- the configured GitHubRepository target applies by default -- \
+         AND (Task 12 bug-fix correction) the key reaching resolve() must \
+         be the BARE numeral '9005', not the verbatim '#9005' matched \
+         text; the pre-fix implementation left the '#' prefix intact here, \
+         which is itself the bug under test"
+    );
+}
+
+#[tokio::test]
+async fn test_process_pull_request_verify_exists_true_unreachable_cross_project_reference_resolves_to_not_found_never_err(
+) {
+    // Re-confirmation (Task 11.3c, already covered at the `GitHubAdapter`
+    // unit level, Task 7/9): an unreachable cross-project target resolves
+    // to `Ok(WorkItemResolution::NotFound)`, never `Err`, end to end
+    // through the full pipeline -- this scenario was previously impossible
+    // to exercise meaningfully through `check_work_item_reference`, since
+    // `cross_project` never reached a provider populated before this fix.
+    let provider = MockGitProvider::new();
+    provider.set_pull_request(PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("fixes unreachable-org/unreachable-repo#9006".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    });
+
+    let fake_tracker = EndToEndTrackerProvider::new(E2eScriptedOutcome::NotFound);
+    let full_calls = fake_tracker.full_calls_handle();
+
+    let config = CurrentPullRequestValidationConfiguration {
+        verify_exists: true,
+        tracker: crate::issue_tracking::TrackerConfig::GitHub,
+        work_item_reference_pattern: WORK_ITEM_REGEX.to_string(),
+        ..Default::default()
+    };
+    let warden = MergeWarden::with_config(provider, config)
+        .with_github_tracker_provider(Box::new(fake_tracker));
+
+    let result = warden
+        .process_pull_request("owner", "repo", 1)
+        .await
+        .unwrap();
+
+    assert!(
+        !result.work_item_referenced,
+        "an unreachable cross-project target must fail the check (never \
+         panic, never silently pass)"
+    );
+    assert_eq!(
+        full_calls.lock().unwrap().as_slice(),
+        [crate::issue_tracking::WorkItemReference {
+            key: "9006".to_string(),
+            cross_project: Some(crate::issue_tracking::CrossProjectHint {
+                project: "unreachable-org/unreachable-repo".to_string(),
+            }),
+        }]
+        .as_slice(),
+        "the unreachable cross-project reference must still reach \
+         resolve() correctly populated"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// communicate_pr_work_item_validity_status — the five new message bodies
+// ---------------------------------------------------------------------------
+
+fn work_item_pr_fixture() -> PullRequest {
+    PullRequest {
+        number: 1,
+        title: "feat: add new feature".to_string(),
+        draft: false,
+        body: Some("Fixes #42".to_string()),
+        author: Some(User {
+            id: 456,
+            login: "developer123".to_string(),
+        }),
+        milestone_number: None,
+        head_sha: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn test_all_seven_work_item_comment_bodies_are_pairwise_distinct() {
+    let provider = MockGitProvider::new();
+    let warden = MergeWarden::new(provider);
+    let pr = work_item_pr_fixture();
+
+    let scenarios: Vec<(&str, WorkItemValidationResult)> = vec![
+        (
+            "missing_reference",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: None,
+            },
+        ),
+        (
+            "config_error",
+            WorkItemValidationResult {
+                validation: ValidationResult::config_error("pattern failed to compile".to_string()),
+                outcome: None,
+            },
+        ),
+        (
+            "closed",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(WorkItemOutcome::Closed),
+            },
+        ),
+        (
+            "not_found",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(WorkItemOutcome::NotFound),
+            },
+        ),
+        (
+            "tracker_unreachable",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(WorkItemOutcome::TrackerUnreachable(
+                    "connection timed out".to_string(),
+                )),
+            },
+        ),
+        (
+            "authentication_failed",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(WorkItemOutcome::AuthenticationFailed(
+                    "token expired".to_string(),
+                )),
+            },
+        ),
+        (
+            "configuration_invalid",
+            WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(WorkItemOutcome::ConfigurationInvalid(
+                    "unknown tracker profile".to_string(),
+                )),
+            },
+        ),
+    ];
+
+    let mut bodies: Vec<(&str, String)> = Vec::new();
+    for (name, validation_result) in &scenarios {
+        let text = warden
+            .communicate_pr_work_item_validity_status("owner", "repo", &pr, validation_result)
+            .await;
+        assert!(
+            !text.is_empty(),
+            "scenario {name:?} must produce a non-empty comment body"
+        );
+        bodies.push((name, text));
+    }
+
+    for i in 0..bodies.len() {
+        for j in (i + 1)..bodies.len() {
+            assert_ne!(
+                bodies[i].1, bodies[j].1,
+                "comment bodies for {:?} and {:?} must be textually distinct, \
+                 both were: {:?}",
+                bodies[i].0, bodies[j].0, bodies[i].1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_work_item_closed_outcome_applies_missing_label_and_posts_comment() {
+    let provider = MockGitProvider::new();
+    let warden = MergeWarden::new(provider);
+    let pr = work_item_pr_fixture();
+    let validation_result = WorkItemValidationResult {
+        validation: ValidationResult::invalid(),
+        outcome: Some(WorkItemOutcome::Closed),
+    };
+
+    warden
+        .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
+        .await;
+
+    let labels = warden.provider.get_labels();
+    assert!(
+        labels.iter().any(|l| l.name == MISSING_WORK_ITEM_LABEL),
+        "a Closed outcome must still apply the missing-work-item label, \
+         exactly like the ordinary missing-reference path"
+    );
+
+    let comments = warden.provider.get_comments();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.body.contains(WORK_ITEM_COMMENT_MARKER)),
+        "a Closed outcome must post a work-item comment"
+    );
+}
+
+#[tokio::test]
+async fn test_work_item_outcome_comment_is_idempotent_across_repeated_calls() {
+    let provider = MockGitProvider::new();
+    let warden = MergeWarden::new(provider);
+    let pr = work_item_pr_fixture();
+    let validation_result = WorkItemValidationResult {
+        validation: ValidationResult::invalid(),
+        outcome: Some(WorkItemOutcome::NotFound),
+    };
+
+    warden
+        .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
+        .await;
+    warden
+        .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
+        .await;
+
+    let comments = warden.provider.get_comments();
+    let work_item_comments: Vec<_> = comments
+        .iter()
+        .filter(|c| c.body.contains(WORK_ITEM_COMMENT_MARKER))
+        .collect();
+    assert_eq!(
+        work_item_comments.len(),
+        1,
+        "an identical NotFound outcome posted twice must reuse the existing \
+         comment (delete-then-repost reconciliation is a no-op when the \
+         body is unchanged), never duplicate it"
+    );
+}
+
+#[tokio::test]
+async fn test_work_item_outcome_comment_true_no_op_never_deletes_when_unchanged() {
+    // Mutation-kill test for a survivor found by the Task 10 QA audit: a
+    // mutant flipping `existing_work_item_comments[0].1 == comment` to `!=`
+    // inverts `already_up_to_date`, so an UNCHANGED comment is deleted and
+    // reposted instead of being left alone. The prior idempotency test only
+    // asserts the final comment COUNT, which stays 1 either way (delete
+    // then repost also nets out to one comment) -- it cannot distinguish a
+    // true no-op from a delete-then-repost that happens to land on the same
+    // body. This test asserts `delete_comment` is never invoked at all when
+    // the second call's rendered body is identical to the first's.
+    let provider = MockGitProvider::new();
+    let warden = MergeWarden::new(provider);
+    let pr = work_item_pr_fixture();
+    let validation_result = WorkItemValidationResult {
+        validation: ValidationResult::invalid(),
+        outcome: Some(WorkItemOutcome::NotFound),
+    };
+
+    warden
+        .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
+        .await;
+    assert_eq!(
+        warden.provider.get_delete_comment_calls(),
+        0,
+        "the first call posts a brand-new comment; nothing exists yet to delete"
+    );
+
+    warden
+        .communicate_pr_work_item_validity_status("owner", "repo", &pr, &validation_result)
+        .await;
+    assert_eq!(
+        warden.provider.get_delete_comment_calls(),
+        0,
+        "a second call with an IDENTICAL rendered body must be a true no-op \
+         -- delete_comment must never be invoked, not merely net out to the \
+         same final comment count"
     );
 }

@@ -66,6 +66,8 @@ Controls work item reference validation.
 | `required` | bool | `false` | When `true`, the PR description must contain a matching work item reference. |
 | `pattern` | string | *(GitHub issue patterns)* | Regular expression applied to the PR description. Omit to use the built-in pattern. Must be 256 bytes or shorter and compile within a fixed internal size budget — see note below. |
 | `label_if_missing` | string | *(none)* | Label applied when no work item reference is found. Removed when a valid reference is added. |
+| `verify_exists` | bool | `false` | When `true`, Merge Warden calls out to the configured issue tracker (see `tracker` below) to confirm the referenced work item **exists and is open**, instead of only checking that `pattern` matched. See [Configure work item validation — verify_exists](../how-to/configure-work-item-validation.md#verifying-the-reference-actually-resolves-verify_exists). |
+| `tracker` | table | *(omitted — GitHub, this repository)* | Selects which issue tracker `verify_exists` verifies against. See [`[policies.pullRequests.workItem.tracker]`](#policiespullrequestsworkitemtracker) below. Ignored when `verify_exists = false`. |
 
 **Built-in default pattern** matches:
 `fixes #123`, `closes GH-456`, `resolves https://github.com/owner/repo/issues/789`,
@@ -76,6 +78,78 @@ Controls work item reference validation.
 > item check fail closed with a distinct "the configured pattern is invalid" comment — it
 > does not fall back to the built-in pattern and does not disable the check. See
 > [How Merge Warden works — regex pattern validation](../explanation/how-merge-warden-works.md#regex-pattern-validation).
+
+### `[policies.pullRequests.workItem.tracker]`
+
+Optional. Selects the issue tracker `verify_exists` resolves references against. Omitting
+this table entirely (the default) uses the GitHub tracker, the PR's own repository, and
+Merge Warden's existing installation credentials — no additional setup required.
+
+The table is tagged by `kind`; each `kind` requires a different set of fields, and
+supplying a field that does not belong to the selected `kind` is rejected as an unknown
+field (`deny_unknown_fields`). **None of these fields may ever be `base_url` or
+`auth_token_env`** — those connection details live exclusively on an operator-defined
+tracker profile in the application configuration (see
+[Application configuration schema](app-config.md#policiestracker_profilesname)), never in
+this file. This split is deliberate — see
+[ADR-007](https://github.com/pvandervelde/merge_warden/blob/master/docs/adr/ADR-007-issue-tracker-abstraction.md).
+
+| `kind` | Additional fields | Needs `profile`? | Notes |
+| :--- | :--- | :--- | :--- |
+| `github` | *(none)* | No | Default when the table is omitted. Same repository as the PR. |
+| `github_repository` | `owner` (string), `repo` (string) | No | A different GitHub repository, still via the installation credential. |
+| `azure_devops` | `profile` (string), `organization` (string), `project` (string) | Yes | |
+| `jira` | `profile` (string), `project_key` (string) | Yes | |
+| `gitlab` | `profile` (string), `project_path` (string, e.g. `"group/project"`) | Yes | |
+| `linear` | `profile` (string), `team_key` (string) | Yes | |
+
+`profile` must name a key defined under
+[`[policies.tracker_profiles.<name>]`](app-config.md#policiestracker_profilesname) in the
+operator's application configuration, and that profile's own tracker kind must match this
+table's `kind` — an unknown profile name or a kind mismatch is a configuration error,
+reported at config-resolution time, and the work item check is never evaluated against a
+partially-resolved tracker.
+
+The project-scoping fields (`organization`/`project`, `project_key`, `project_path`,
+`team_key`) are restricted to a safe character set (ASCII letters, digits, and a small set
+of punctuation such as `-`, `_`, `.`, and — for `project_path` only — `/`). A value
+containing `@`, `:`, a scheme delimiter, or whitespace is rejected.
+
+**Non-GitHub trackers also require a `pattern` that is not the built-in GitHub-shaped
+default** — see
+[Configure work item validation — tracker and pattern mismatch](../how-to/configure-work-item-validation.md#tracker-and-pattern-mismatch).
+
+**Example — GitHub, a different repository:**
+
+```toml
+[policies.pullRequests.workItem]
+required = true
+verify_exists = true
+
+[policies.pullRequests.workItem.tracker]
+kind = "github_repository"
+owner = "my-org"
+repo = "tracking-repo"
+```
+
+**Example — Jira, via an operator-defined profile named `jira_support`:**
+
+```toml
+[policies.pullRequests.workItem]
+required = true
+pattern = "PROJ-\\d+"
+verify_exists = true
+
+[policies.pullRequests.workItem.tracker]
+kind = "jira"
+profile = "jira_support"
+project_key = "PROJ"
+```
+
+See [Configure work item validation](../how-to/configure-work-item-validation.md) for a
+full walkthrough, including the five distinct failure messages Merge Warden posts
+(not-found, closed, tracker-unreachable, credential-rejected, invalid tracker
+configuration) and the fixed 60-second resolution cache / 20-reference-per-event cap.
 
 ---
 

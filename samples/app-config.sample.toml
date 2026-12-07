@@ -52,6 +52,43 @@ enable_work_item_validation = true
 # default_work_item_pattern = "(?i)(fixes|closes|resolves|references|relates to)\\s+(#\\d+|GH-\\d+|https://github\\.com/[^/]+/[^/]+/issues/\\d+|[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+#\\d+)"
 default_missing_work_item_label = "pr-issue: missing-work-item"
 
+# ---------------------------------------------------------------------------
+# Tracker profiles (optional).
+#
+# Operator-defined connections to non-GitHub issue trackers. A repository's own
+# .github/merge-warden.toml can select one of these by name (via
+# [policies.pullRequests.workItem.tracker].profile) and supply only
+# project-scoping identifiers — it can never set base_url or auth_token_env
+# itself. This split exists to prevent a repository config change from pointing
+# Merge Warden's outbound request at an attacker-controlled host while also
+# naming which secret to send it (see docs/adr/ADR-007-issue-tracker-abstraction.md).
+#
+# base_url must be "https://" for every self-hostable tracker kind — this is
+# validated eagerly when the server starts; a malformed profile here prevents
+# the server from starting at all. auth_token_env names an environment
+# variable the server process can read; it is never the credential itself.
+# Linear has no base_url field (cloud-only, fixed endpoint).
+#
+# [policies.tracker_profiles.jira_support]
+# kind           = "jira"
+# base_url       = "https://my-team.atlassian.net"
+# auth_token_env = "MERGE_WARDEN_TRACKER_JIRA_TOKEN"
+#
+# [policies.tracker_profiles.ado_internal]
+# kind           = "azure_devops"
+# base_url       = "https://my-ado-server.internal.example.com"
+# auth_token_env = "MERGE_WARDEN_TRACKER_ADO_PAT"
+#
+# [policies.tracker_profiles.gitlab_main]
+# kind           = "gitlab"
+# base_url       = "https://gitlab.com"
+# auth_token_env = "MERGE_WARDEN_TRACKER_GITLAB_TOKEN"
+#
+# [policies.tracker_profiles.company_linear]
+# kind           = "linear"
+# auth_token_env = "MERGE_WARDEN_TRACKER_LINEAR_KEY"
+# ---------------------------------------------------------------------------
+
 # PR size checking — disabled by default at app level.
 [policies.pr_size_check]
 enabled = false

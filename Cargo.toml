@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/core",
     "crates/developer_platforms",
+    "crates/issue_trackers",
     #"crates/aws-lambda",
     "crates/server",
     "crates/cli",

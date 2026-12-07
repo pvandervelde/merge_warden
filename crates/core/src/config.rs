@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
 
 use crate::errors::ConfigLoadError;
+use crate::issue_tracking as issue_trackers;
 use crate::size::SizeThresholds;
 use crate::MetricsRecorder;
 
@@ -281,6 +282,21 @@ pub const MAX_PATTERN_LENGTH: usize = 256;
 /// constant — never configurable per repository or organization. The crate's
 /// `dfa_size_limit` is deliberately left untouched at its crate default.
 pub const PATTERN_COMPILE_SIZE_LIMIT: usize = 1_048_576;
+
+/// Maximum number of distinct `WorkItemReference` values resolved against
+/// the configured issue tracker per PR webhook event.
+///
+/// A fixed application constant, alongside [`MAX_PATTERN_LENGTH`] — not
+/// configurable per repository or organization. References beyond this cap
+/// are not verified: they are treated as `Ok(WorkItemResolution::NotFound)`,
+/// never as an error, so a PR body crafted with many reference-shaped
+/// strings cannot trigger unbounded outbound tracker API calls for a single
+/// event, and behaviour stays deterministic regardless of how many
+/// reference-shaped strings a PR body contains.
+///
+/// See `docs/spec/interfaces/issue-tracker.md` §10 ("Per-Event Reference
+/// Count Cap").
+pub const MAX_WORK_ITEM_REFERENCES_PER_EVENT: usize = 20;
 
 /// Fixed capacity (entry count) of the process-wide [`CompiledPatternCache`].
 ///
@@ -779,6 +795,26 @@ pub struct ApplicationDefaults {
     /// repository or org policy file. See [`BrokenRepoConfigBehaviour`].
     #[serde(default)]
     pub broken_repo_config_behaviour: BrokenRepoConfigBehaviour,
+
+    /// Operator-defined tracker connections, keyed by profile name. The
+    /// only place `base_url` and `auth_token_env` may be set — never in a
+    /// repository's or org's own config file.
+    ///
+    /// This is deliberately an application-level setting only, the same
+    /// placement pattern as `broken_repo_config_behaviour` and
+    /// `repository_scope`: it is **not** part of the [`PolicySet`] merge
+    /// chain and cannot be set in a repository or org policy file (neither
+    /// [`PoliciesConfig`] nor [`RepositoryProvidedConfig`] declares a field
+    /// of this name, so an attempt to set it there is silently ignored by
+    /// serde's default unknown-field tolerance rather than ever being
+    /// read).
+    ///
+    /// Default: empty map (no non-GitHub trackers usable until the
+    /// operator defines at least one profile).
+    ///
+    /// TOML key: `[policies.tracker_profiles.<name>]`.
+    #[serde(default)]
+    pub tracker_profiles: HashMap<String, issue_trackers::TrackerProfile>,
 }
 
 impl ApplicationDefaults {
@@ -837,6 +873,7 @@ impl Default for ApplicationDefaults {
             org_policy_source: None,
             repository_scope: None,
             broken_repo_config_behaviour: BrokenRepoConfigBehaviour::default(),
+            tracker_profiles: HashMap::new(),
         }
     }
 }
@@ -1580,6 +1617,47 @@ pub struct CurrentPullRequestValidationConfiguration {
     /// The label to apply when no work item reference is found. No label will be applied if set to `None`.
     pub missing_work_item_label: Option<String>,
 
+    /// Opt-in live verification against the configured issue tracker, mirroring
+    /// [`WorkItemPolicyConfig::verify_exists`] after the merge chain has resolved
+    /// it. `false` (the default) preserves syntactic-only behaviour exactly.
+    ///
+    /// Forwarded from `PolicySet.work_item.verify_exists` by
+    /// [`PolicySet::to_validation_config`] (and from the single-tier
+    /// `WorkItemPolicyConfig` by the legacy
+    /// [`RepositoryProvidedConfig::to_validation_config`] path). See
+    /// `docs/spec/interfaces/core-config-validation.md` ("Work Item Verification
+    /// Additions").
+    pub verify_exists: bool,
+
+    /// Which tracker to verify against, mirroring [`WorkItemPolicyConfig::tracker`]
+    /// after the merge chain has resolved it.
+    ///
+    /// Forwarded from `PolicySet.work_item.tracker` by
+    /// [`PolicySet::to_validation_config`] (and from the single-tier
+    /// `WorkItemPolicyConfig` by the legacy
+    /// [`RepositoryProvidedConfig::to_validation_config`] path).
+    pub tracker: issue_trackers::TrackerConfig,
+
+    /// Operator-defined tracker connections, mirroring
+    /// [`ApplicationDefaults::tracker_profiles`] after the merge chain has
+    /// resolved it (Task 10.3). Needed so
+    /// [`crate::checks::check_work_item_reference`] can call
+    /// [`validate_tracker_configuration`] and
+    /// [`crate::tracker_provider::resolve_tracker_provider`] without a
+    /// separate parameter threaded through its own signature or
+    /// `MergeWarden::process_pull_request`'s call site — see Task 10's own
+    /// "app_defaults threading" design note for why this field, rather than
+    /// a new function parameter, was chosen.
+    ///
+    /// Populated from [`ApplicationDefaults::tracker_profiles`] by
+    /// [`PolicySet::to_validation_config`] and
+    /// [`CurrentPullRequestValidationConfiguration::from_app_defaults`].
+    /// The legacy, test-only [`RepositoryProvidedConfig::to_validation_config`]
+    /// path has no [`ApplicationDefaults`] reference available and always
+    /// defaults this to an empty map — acceptable because that path is not
+    /// reachable from any production call site (see its own doc comment).
+    pub tracker_profiles: HashMap<String, issue_trackers::TrackerProfile>,
+
     /// Configuration for PR size checking
     pub pr_size_check: PrSizeCheckConfig,
 
@@ -1632,6 +1710,9 @@ impl CurrentPullRequestValidationConfiguration {
             enforce_work_item_references: app.enable_work_item_validation,
             work_item_reference_pattern: app.default_work_item_pattern.clone(),
             missing_work_item_label: app.default_missing_work_item_label.clone(),
+            verify_exists: false,
+            tracker: issue_trackers::TrackerConfig::default(),
+            tracker_profiles: app.tracker_profiles.clone(),
             pr_size_check: app.pr_size_check.clone(),
             change_type_labels: Some(app.change_type_labels.clone()),
             wip_check: app.wip_check.clone(),
@@ -1672,6 +1753,9 @@ impl CurrentPullRequestValidationConfiguration {
                 WORK_ITEM_REGEX.to_string()
             },
             missing_work_item_label,
+            verify_exists: false,
+            tracker: issue_trackers::TrackerConfig::default(),
+            tracker_profiles: HashMap::new(),
             pr_size_check: pr_size_check.unwrap_or_default(),
             change_type_labels: None, // Use default behavior for tests
             wip_check: WipCheckConfig::default(),
@@ -1694,6 +1778,9 @@ impl Default for CurrentPullRequestValidationConfiguration {
             enforce_work_item_references: true,
             work_item_reference_pattern: WORK_ITEM_REGEX.to_string(),
             missing_work_item_label: Some(MISSING_WORK_ITEM_LABEL.to_string()),
+            verify_exists: false,
+            tracker: issue_trackers::TrackerConfig::default(),
+            tracker_profiles: HashMap::new(),
             pr_size_check: PrSizeCheckConfig::default(),
             change_type_labels: None, // Default to None, will be populated from app defaults
             wip_check: WipCheckConfig::default(),
@@ -1923,6 +2010,19 @@ impl RepositoryProvidedConfig {
             enforce_work_item_references,
             work_item_reference_pattern,
             missing_work_item_label,
+            // Legacy `RepositoryProvidedConfig::to_validation_config` path (being
+            // superseded by `PolicySet::to_validation_config`, see that method's
+            // doc comment). Forwarded for real from the same
+            // `WorkItemPolicyConfig` the other work-item fields above already
+            // read from — no merge chain involved on this single-tier path.
+            verify_exists: pr_policies.work_item_policies.verify_exists,
+            tracker: pr_policies.work_item_policies.tracker.clone(),
+            // Legacy path: no `ApplicationDefaults` reference is available here
+            // (see this field's own doc comment) — always empty. Not reachable
+            // from any production call site; `resolve_pull_request_config` uses
+            // `PolicySet::to_validation_config` instead, which populates this
+            // for real.
+            tracker_profiles: HashMap::new(),
             pr_size_check,
             change_type_labels: self.change_type_labels.clone(),
             wip_check,
@@ -1978,6 +2078,22 @@ pub struct WorkItemPolicyConfig {
     /// Label to apply when work item reference is missing
     #[serde(default = "WorkItemPolicyConfig::default_label")]
     pub label_if_missing: Option<String>,
+
+    /// Opt-in live verification against the configured issue tracker.
+    /// `false` (the default) preserves syntactic-only behaviour exactly —
+    /// the check passes on any reference matching `pattern`, regardless of
+    /// whether it resolves to anything real. `true` means the reference
+    /// must resolve to a work item that both exists and is open.
+    #[serde(default)]
+    pub verify_exists: bool,
+
+    /// Which tracker to verify against. Defaults to the GitHub tracker,
+    /// using this repository, when omitted. Never carries a connection
+    /// coordinate (`base_url`, `auth_token_env`) directly —
+    /// non-`GitHub`/`GitHubRepository` variants name an operator-defined
+    /// `profile` instead (see [`ApplicationDefaults::tracker_profiles`]).
+    #[serde(default)]
+    pub tracker: issue_trackers::TrackerConfig,
 }
 
 impl WorkItemPolicyConfig {
@@ -2003,13 +2119,24 @@ impl WorkItemPolicyConfig {
     /// - `pattern`: `over.pattern` if non-empty and not equal to `WORK_ITEM_REGEX`;
     ///   otherwise `base.pattern`
     /// - `label_if_missing`: `over.label_if_missing` if `Some`; otherwise `base.label_if_missing`
+    /// - `verify_exists`: `base.verify_exists || over.verify_exists` (OR semantics — once
+    ///   verification is required by either tier, no lower-priority tier re-asserting the
+    ///   default can turn it back off)
+    /// - `tracker`: `over.tracker` if not `TrackerConfig::default()`; otherwise `base.tracker`
+    ///   (same "non-default `over` wins" idiom as `pattern` above)
     ///
-    /// See `docs/spec/interfaces/policy-engine.md` §2.2 for the full contract.
+    /// See `docs/spec/interfaces/policy-engine.md` §2.2 and
+    /// `docs/spec/interfaces/core-config-validation.md` ("Merge rules") for the full contract.
     pub(crate) fn merge(base: &Self, over: &Self) -> Self {
         let pattern = if !over.pattern.is_empty() && over.pattern != WORK_ITEM_REGEX {
             over.pattern.clone()
         } else {
             base.pattern.clone()
+        };
+        let tracker = if over.tracker != issue_trackers::TrackerConfig::default() {
+            over.tracker.clone()
+        } else {
+            base.tracker.clone()
         };
         Self {
             required: base.required || over.required,
@@ -2018,6 +2145,8 @@ impl WorkItemPolicyConfig {
                 .label_if_missing
                 .clone()
                 .or_else(|| base.label_if_missing.clone()),
+            verify_exists: base.verify_exists || over.verify_exists,
+            tracker,
         }
     }
 }
@@ -2028,6 +2157,8 @@ impl Default for WorkItemPolicyConfig {
             required: Self::default_required(),
             pattern: Self::default_pattern(),
             label_if_missing: Self::default_label(),
+            verify_exists: false,
+            tracker: issue_trackers::TrackerConfig::default(),
         }
     }
 }
@@ -2621,6 +2752,9 @@ impl PolicySet {
             invalid_title_label: self.title.label_if_missing.clone(),
             enforce_work_item_references: self.work_item.required,
             work_item_reference_pattern: self.work_item.pattern.clone(),
+            verify_exists: self.work_item.verify_exists,
+            tracker: self.work_item.tracker.clone(),
+            tracker_profiles: app_defaults.tracker_profiles.clone(),
             missing_work_item_label: self.work_item.label_if_missing.clone(),
             pr_size_check: self.size.clone(),
             change_type_labels: Some(self.change_type_labels.clone()),
@@ -2661,6 +2795,12 @@ impl PolicySet {
                 required: false,
                 pattern: app.default_work_item_pattern.clone(),
                 label_if_missing: app.default_missing_work_item_label.clone(),
+                // `ApplicationDefaults` carries no app-wide `verify_exists`/`tracker`
+                // settings — both are repository/org-controlled fields on
+                // `WorkItemPolicyConfig` only, so the app tier always
+                // contributes their compiled-in defaults here.
+                verify_exists: false,
+                tracker: issue_trackers::TrackerConfig::default(),
             },
             size: app.pr_size_check.clone(),
             wip: app.wip_check.clone(),
@@ -2885,6 +3025,194 @@ pub fn validate_repository_scope_patterns(
     {
         compile_repository_scope_pattern(pattern)
             .map_err(|_| ConfigLoadError::InvalidRepositoryScopePattern(pattern.clone()))?;
+    }
+
+    Ok(())
+}
+
+/// Resolves and validates a merged [`WorkItemPolicyConfig`]'s `tracker`
+/// selection against the operator-defined `tracker_profiles` map, and
+/// checks tracker/pattern alignment (Task 6.4 + 6.5 combined).
+///
+/// Runs ONCE, at config-resolution time, after [`PolicySet::merge`] has
+/// produced the effective `WorkItemPolicyConfig` — this is deliberately
+/// NOT a `PolicySet::merge` rule itself: merging happens per-tier, while
+/// this check only makes sense applied to the final, fully-resolved value.
+///
+/// # Errors
+/// Returns `Err(issue_trackers::IssueTrackerError::InvalidConfiguration)`,
+/// fail-closed and maintainer-visible, when:
+/// - `work_item.tracker` is a non-`GitHub`/`GitHubRepository` variant whose
+///   `profile` name is not a key in `tracker_profiles` (unknown profile);
+/// - the named profile exists but its [`issue_trackers::TrackerProfile::kind`]
+///   does not match the `tracker` variant's own kind (e.g. `tracker.kind =
+///   "jira"` naming a profile defined with `kind = "azure_devops"`);
+/// - any project-scoping identifier carried by `work_item.tracker`
+///   (`organization`/`project`, `project_key`, `project_path`, or
+///   `team_key`) fails [`issue_trackers::config::validate_scoping_identifier`]'s
+///   charset/structure checks;
+/// - `work_item.tracker` resolves to a kind other than `GitHub` and
+///   `work_item.pattern` is still exactly the built-in [`WORK_ITEM_REGEX`]
+///   default (the tracker/pattern alignment check).
+///
+/// `GitHub` and `GitHubRepository` are exempt from every check above: both
+/// resolve to the GitHub tracker kind, need no operator-defined profile,
+/// and are compatible with the built-in default pattern by construction.
+///
+/// See `docs/spec/interfaces/core-config-validation.md` ("New Validation:
+/// Tracker/Profile Resolution and Pattern Alignment") and
+/// `docs/spec/interfaces/issue-tracker.md` §3.7.
+///
+/// Wired in for real (Task 10.3) from `crate::checks::check_work_item_reference`'s
+/// `verify_exists = true` branch, which constructs a synthetic
+/// `WorkItemPolicyConfig` from the already-flattened
+/// `CurrentPullRequestValidationConfiguration` fields and calls this function
+/// before attempting any resolution. Also exercised directly by the unit
+/// tests in `config_tests.rs`.
+pub(crate) fn validate_tracker_configuration(
+    work_item: &WorkItemPolicyConfig,
+    tracker_profiles: &HashMap<String, issue_trackers::TrackerProfile>,
+) -> Result<(), issue_trackers::IssueTrackerError> {
+    use issue_trackers::config::ScopingCharset;
+    use issue_trackers::{TrackerConfig, TrackerKind};
+
+    let kind = work_item.tracker.kind();
+
+    // `GitHub`/`GitHubRepository` both resolve to `TrackerKind::GitHub`:
+    // no operator-defined profile to look up, no project-scoping
+    // identifier to validate, and compatible with the built-in default
+    // pattern by construction. Exempt from every check below.
+    if kind == TrackerKind::GitHub {
+        return Ok(());
+    }
+
+    match &work_item.tracker {
+        TrackerConfig::GitHub | TrackerConfig::GitHubRepository { .. } => {
+            // Unreachable: already handled by the `kind == TrackerKind::GitHub`
+            // early return above.
+        }
+        TrackerConfig::AzureDevOps {
+            profile,
+            organization,
+            project,
+        } => {
+            validate_profile_kind(profile, kind, tracker_profiles)?;
+            issue_trackers::config::validate_scoping_identifier(
+                "organization",
+                organization,
+                ScopingCharset::AlphanumericDashUnderscoreDot,
+            )?;
+            issue_trackers::config::validate_scoping_identifier(
+                "project",
+                project,
+                ScopingCharset::AlphanumericDashUnderscoreDot,
+            )?;
+        }
+        TrackerConfig::Jira {
+            profile,
+            project_key,
+        } => {
+            validate_profile_kind(profile, kind, tracker_profiles)?;
+            issue_trackers::config::validate_scoping_identifier(
+                "project_key",
+                project_key,
+                ScopingCharset::AlphanumericDashUnderscore,
+            )?;
+        }
+        TrackerConfig::GitLab {
+            profile,
+            project_path,
+        } => {
+            validate_profile_kind(profile, kind, tracker_profiles)?;
+            issue_trackers::config::validate_scoping_identifier(
+                "project_path",
+                project_path,
+                ScopingCharset::PathSegments,
+            )?;
+        }
+        TrackerConfig::Linear { profile, team_key } => {
+            validate_profile_kind(profile, kind, tracker_profiles)?;
+            issue_trackers::config::validate_scoping_identifier(
+                "team_key",
+                team_key,
+                ScopingCharset::AlphanumericDashUnderscore,
+            )?;
+        }
+    }
+
+    // Tracker/pattern alignment: a non-GitHub tracker left at the
+    // GitHub-shaped built-in default pattern is almost certainly an
+    // oversight — the configured pattern can never match the referenced
+    // tracker's real work-item ID format.
+    if work_item.pattern == WORK_ITEM_REGEX {
+        return Err(issue_trackers::IssueTrackerError::InvalidConfiguration(
+            format!(
+                "tracker is set to {kind:?} but work_item_reference_pattern was left \
+                 at its GitHub-shaped default; configure a pattern that matches this \
+                 tracker's own work-item reference format"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Looks up `profile_name` in `tracker_profiles` and confirms its
+/// [`issue_trackers::TrackerProfile::kind`] matches `expected_kind`.
+///
+/// Shared by every non-`GitHub` [`issue_trackers::TrackerConfig`] variant
+/// handled in [`validate_tracker_configuration`] — factored out so the
+/// "unknown profile" / "profile kind mismatch" error messages are produced
+/// identically regardless of which tracker variant is being validated.
+fn validate_profile_kind(
+    profile_name: &str,
+    expected_kind: issue_trackers::TrackerKind,
+    tracker_profiles: &HashMap<String, issue_trackers::TrackerProfile>,
+) -> Result<(), issue_trackers::IssueTrackerError> {
+    let profile = tracker_profiles.get(profile_name).ok_or_else(|| {
+        issue_trackers::IssueTrackerError::InvalidConfiguration(format!(
+            "unknown tracker profile {profile_name:?}: no entry with this name exists in \
+             tracker_profiles"
+        ))
+    })?;
+
+    let actual_kind = profile.kind();
+    if actual_kind != expected_kind {
+        return Err(issue_trackers::IssueTrackerError::InvalidConfiguration(
+            format!(
+                "tracker profile {profile_name:?} is kind {actual_kind:?}, but the work \
+                 item tracker expects kind {expected_kind:?}"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Eagerly validates every [`ApplicationDefaults::tracker_profiles`]
+/// entry's outbound-connection target at server startup (Task 6.7).
+///
+/// Intended to be called once during configuration loading (see
+/// `crates/server/src/config.rs::load_config`), mirroring
+/// [`validate_repository_scope_patterns`]'s fail-fast-at-startup
+/// precedent: a malformed operator profile must fail process startup
+/// rather than surfacing only once a pull request referencing that
+/// tracker is evaluated.
+///
+/// # Errors
+/// Returns `Err(ConfigLoadError::InvalidTrackerProfile)` for the first
+/// profile (in iteration order) whose
+/// [`issue_trackers::TrackerProfile::validate`] call fails (e.g. a
+/// non-`https://` `base_url`). Reuses that method's own HTTPS-only check
+/// rather than re-implementing it.
+///
+pub fn validate_tracker_profiles_https_only(
+    tracker_profiles: &HashMap<String, issue_trackers::TrackerProfile>,
+) -> Result<(), ConfigLoadError> {
+    for (name, profile) in tracker_profiles {
+        profile.validate().map_err(|e| {
+            ConfigLoadError::InvalidTrackerProfile(format!("profile {name:?}: {e}"))
+        })?;
     }
 
     Ok(())

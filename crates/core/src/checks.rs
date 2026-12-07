@@ -11,12 +11,17 @@
 
 use crate::{
     config::{BypassRule, CurrentPullRequestValidationConfiguration, VALID_PR_TYPES},
+    issue_tracking::{
+        CrossProjectHint, IssueTrackerError, IssueTrackerProvider, WorkItemReference,
+        WorkItemResolution, WorkItemState,
+    },
     size::PrSizeInfo,
     validation_result::{BypassInfo, BypassRuleType, ValidationResult},
 };
 use merge_warden_developer_platforms::models::{PullRequest, PullRequestFile, User};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -891,23 +896,263 @@ pub fn check_pr_title(
     }
 }
 
+/// The reason a `verify_exists = true` work-item check failed, once at least
+/// one reference was extracted from the PR body and submitted for
+/// resolution against the configured issue tracker.
+///
+/// This is a five-way distinction. ADR-007 point 8 requires the first four
+/// variants ([`Closed`][Self::Closed], [`NotFound`][Self::NotFound],
+/// [`TrackerUnreachable`][Self::TrackerUnreachable],
+/// [`AuthenticationFailed`][Self::AuthenticationFailed]) to "remain a
+/// required, user-visible distinction in every implementation and every
+/// test suite." [`ConfigurationInvalid`][Self::ConfigurationInvalid] is a
+/// Task-10 addition on top of that mandated set: it separates "the
+/// tracker/profile *configuration itself* was rejected before any network
+/// attempt" (unknown profile, profile/tracker kind mismatch, invalid
+/// project-scoping identifier, or a non-GitHub tracker left at the
+/// GitHub-shaped default pattern — see
+/// [`crate::config::validate_tracker_configuration`]) from
+/// [`AuthenticationFailed`][Self::AuthenticationFailed], which the task's own
+/// binding design note reserves for a credential the tracker itself
+/// rejected (or a resolvable-but-unavailable GitHub default). Flagged for
+/// Security Reviewer: this fifth case is an interpretive addition, not a
+/// literal requirement of ADR-007 point 8's four-way list.
+///
+/// # Examples
+///
+/// ```
+/// use merge_warden_core::checks::WorkItemOutcome;
+///
+/// let outcome = WorkItemOutcome::TrackerUnreachable("connection timed out".to_string());
+/// assert!(matches!(outcome, WorkItemOutcome::TrackerUnreachable(_)));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkItemOutcome {
+    /// At least one resolved reference exists but none is open — the
+    /// first-encountered reference (in extraction order) resolved to
+    /// `WorkItemResolution::Found { state: WorkItemState::Closed }`.
+    Closed,
+
+    /// No resolved reference matched a real work item — the
+    /// first-encountered reference resolved to `WorkItemResolution::NotFound`
+    /// (does not exist, inaccessible, or beyond the per-event cap).
+    NotFound,
+
+    /// The configured tracker could not be reached at all while resolving
+    /// the first-encountered reference whose resolution failed this way —
+    /// `IssueTrackerError::RequestFailed`'s message, verbatim.
+    TrackerUnreachable(String),
+
+    /// The configured tracker rejected the credential presented
+    /// (`IssueTrackerError::AuthenticationFailed`), or `resolve_tracker_provider`
+    /// itself could not produce a provider for a resolvable identity (its own
+    /// `IssueTrackerError::InvalidConfiguration`, e.g. a `GitHub`-kind tracker
+    /// selected with no GitHub default provider injected) — the underlying
+    /// message, verbatim.
+    AuthenticationFailed(String),
+
+    /// The tracker/profile *configuration itself* was rejected by
+    /// [`crate::config::validate_tracker_configuration`] before any
+    /// resolution attempt was made. Never reflects a tracker response — see
+    /// this enum's own doc comment for why this is distinct from
+    /// [`AuthenticationFailed`][Self::AuthenticationFailed].
+    ConfigurationInvalid(String),
+}
+
+/// The result of validating a PR's work-item reference(s), combining the
+/// underlying pass/fail/bypass/config-error outcome with, when relevant, a
+/// structured [`WorkItemOutcome`] diagnosing *why* a `verify_exists = true`
+/// resolution attempt failed.
+///
+/// Mirrors [`TitleValidationResult`]'s shape exactly — see that type's own
+/// doc comment for the precedent this type follows. `outcome` is:
+///
+/// - `None` when the check passed (valid content or bypassed), when the
+///   configured `work_item_reference_pattern` itself failed to compile
+///   (`validation.config_error`), when no reference-shaped text was found in
+///   the PR body at all (the pre-existing "missing reference" path, left
+///   byte-for-byte unchanged), or whenever `verify_exists` is `false` (the
+///   default — syntactic-only behaviour, identical to pre-Task-10 behaviour).
+/// - `Some(_)` only when `verify_exists = true`, at least one reference was
+///   extracted from the PR body, and resolution did not produce an aggregate
+///   pass. See [`check_work_item_reference`]'s own doc comment for the
+///   extraction and aggregation rules.
+///
+/// The delegation methods [`is_valid`], [`was_bypassed`], and [`bypass_info`]
+/// forward to the inner [`crate::validation_result::ValidationResult`] so
+/// that existing call sites do not need invasive changes.
+///
+/// # Examples
+///
+/// ```
+/// use merge_warden_core::checks::{WorkItemOutcome, WorkItemValidationResult};
+/// use merge_warden_core::validation_result::ValidationResult;
+///
+/// let result = WorkItemValidationResult {
+///     validation: ValidationResult::invalid(),
+///     outcome: Some(WorkItemOutcome::NotFound),
+/// };
+/// assert!(!result.is_valid());
+/// assert!(!result.was_bypassed());
+/// assert_eq!(result.outcome, Some(WorkItemOutcome::NotFound));
+/// ```
+///
+/// [`is_valid`]: WorkItemValidationResult::is_valid
+/// [`was_bypassed`]: WorkItemValidationResult::was_bypassed
+/// [`bypass_info`]: WorkItemValidationResult::bypass_info
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkItemValidationResult {
+    /// The underlying validation outcome (valid, invalid, bypassed, or config_error).
+    pub validation: ValidationResult,
+
+    /// Structured diagnosis, present only per the rules documented above.
+    pub outcome: Option<WorkItemOutcome>,
+}
+
+impl WorkItemValidationResult {
+    /// Returns `true` if validation passed (either valid content or bypassed).
+    ///
+    /// Delegates to [`ValidationResult::is_valid`][crate::validation_result::ValidationResult::is_valid].
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.validation.is_valid()
+    }
+
+    /// Returns `true` if validation passed due to a bypass rule.
+    ///
+    /// Delegates to [`ValidationResult::was_bypassed`][crate::validation_result::ValidationResult::was_bypassed].
+    #[must_use]
+    pub fn was_bypassed(&self) -> bool {
+        self.validation.was_bypassed()
+    }
+
+    /// Returns the bypass information if a bypass was used, or `None` otherwise.
+    ///
+    /// Delegates to [`ValidationResult::bypass_info`][crate::validation_result::ValidationResult::bypass_info].
+    #[must_use]
+    pub fn bypass_info(&self) -> Option<&BypassInfo> {
+        self.validation.bypass_info()
+    }
+}
+
+/// Extracts every distinct, non-overlapping work-item reference from `body`,
+/// in order of first appearance, deduplicating identical keys.
+///
+/// # Key derivation (Task 10 design decision)
+///
+/// `regex`'s own capture group 2 is used as the key when present —
+/// [`crate::config::WORK_ITEM_REGEX`]'s own group 2 isolates the
+/// reference-identifier token (e.g. `"#123"`, `"GH-456"`, a full URL, or
+/// `"owner/repo#789"`) from its keyword-prefix group 1 (`"fixes"`,
+/// `"closes"`, ...). A custom operator-configured pattern with no capture
+/// groups at all falls back to the whole match (group 0).
+///
+/// Task 11.2: every matched reference's text is additionally run through
+/// [`parse_cross_project_shape`], which classifies an `owner/repo#N` or full
+/// GitHub issue URL shape and splits it into a [`CrossProjectHint`] plus the
+/// bare issue-number key — populating [`WorkItemReference::cross_project`]
+/// instead of always leaving it `None`.
+///
+/// Task 12 bug-fix: [`parse_cross_project_shape`] also strips a bare
+/// `#`/case-insensitive `GH-` prefix down to the bare numeral for the
+/// plain `#N`/`GH-N` shapes (no `cross_project` hint for these — they carry
+/// no project-scoping information at all). [`WorkItemReference::key`] is
+/// therefore always a bare numeral for every `WORK_ITEM_REGEX`-matched
+/// shape; only a custom operator-configured pattern whose own capture is
+/// shaped differently (e.g. Jira's `"PROJ-789"`) is used as-is, unmodified.
+/// This matches [`WorkItemReference::key`]'s own documented contract and
+/// [`merge_warden_issue_trackers::github::GitHubAdapter::resolve`]'s
+/// bare-`u64`-parsing expectation, which has no prefix-stripping of its own.
+///
+/// Deduplication happens on the **raw matched text** (group 2, or group 0
+/// for a group-less custom pattern) — never on the derived bare key. Two
+/// distinct matches can coincidentally share a bare key (`"#42"` and
+/// `"owner/repo#42"` both derive bare key `"42"`) while remaining genuinely
+/// different references; deduping post-derivation would incorrectly
+/// collapse them.
+fn extract_work_item_references(regex: &Regex, body: &str) -> Vec<WorkItemReference> {
+    let mut seen = HashSet::new();
+    let mut refs = Vec::new();
+    for caps in regex.captures_iter(body) {
+        let matched_text = caps
+            .get(2)
+            .or_else(|| caps.get(0))
+            .map(|m| m.as_str())
+            .unwrap_or_default();
+        if seen.insert(matched_text.to_string()) {
+            let (cross_project, bare_key) = parse_cross_project_shape(matched_text);
+            refs.push(WorkItemReference {
+                key: bare_key.to_string(),
+                cross_project,
+            });
+        }
+    }
+    refs
+}
+
 /// Checks if the PR body contains a reference to a work item or GitHub issue,
-/// with support for bypass rules.
+/// with support for bypass rules and, when `verify_exists` is enabled,
+/// live verification against a configured issue tracker (ADR-007).
 ///
 /// This function first checks if the PR author can bypass work item validation
 /// according to the configured bypass rules. If bypass is allowed, the function
 /// returns a successful result with bypass information. Otherwise, it performs
 /// the standard work item reference validation.
 ///
+/// # `verify_exists = false` (the default)
+///
+/// Absolute no-op path, byte-for-byte unchanged from pre-Task-10 behaviour: a
+/// reference-shaped match (`regex.is_match(body)`) is sufficient. This branch
+/// NEVER constructs a tracker provider, NEVER touches
+/// [`crate::tracker_provider::resolve_tracker_provider`] or the per-event
+/// resolution cache, and never even inspects `current_configuration.tracker`.
+///
+/// # `verify_exists = true`
+///
+/// 1. [`crate::config::validate_tracker_configuration`] runs first, before any
+///    resolution attempt — an unknown profile, a profile/tracker kind
+///    mismatch, an invalid project-scoping identifier, or a non-GitHub
+///    tracker left at the GitHub-shaped default pattern short-circuits with
+///    [`WorkItemOutcome::ConfigurationInvalid`] and never reaches a
+///    partially-resolved tracker call.
+/// 2. Every distinct work-item reference is extracted from `pr.body` via
+///    [`extract_work_item_references`]. An empty extraction (no
+///    reference-shaped text at all) falls back to the pre-existing
+///    "missing reference" outcome (`outcome: None`) — `verify_exists` never
+///    changes the message for a PR body with no candidate reference text.
+/// 3. Extracted references are capped at
+///    [`crate::config::MAX_WORK_ITEM_REFERENCES_PER_EVENT`] via
+///    [`crate::tracker_provider::cap_work_item_references`]; references
+///    beyond the cap are treated as `WorkItemResolution::NotFound` without
+///    ever being sent to the tracker.
+/// 4. **Aggregation rule**: the check passes when **at least one** resolved
+///    reference is `WorkItemResolution::Found { state: WorkItemState::Open }`.
+///    Otherwise it fails, and the reported [`WorkItemOutcome`] reflects the
+///    **first** non-`Open` outcome encountered, in extraction order — not
+///    the "worst" or "best" outcome among several. This mirrors the
+///    pre-Task-10 single-reference semantics (`regex.is_match` — any one
+///    match passes) extended naturally to the multi-reference case.
+///
 /// # Arguments
 ///
 /// * `pr` - The pull request to check
 /// * `bypass_rules` - The bypass rules configuration
+/// * `current_configuration` - The resolved validation configuration for this PR
+/// * `repo_owner` - Owner of the repository the PR lives in. Used only to
+///   derive the tracker-resolution-cache identity for a bare
+///   `TrackerConfig::GitHub` selection (which carries no owner/repo of its
+///   own — it implicitly means "this PR's own repository").
+/// * `repo_name` - Name of the repository the PR lives in. See `repo_owner`.
+/// * `github_tracker_provider` - The caller-supplied GitHub-default
+///   [`IssueTrackerProvider`], if one was injected via
+///   [`crate::MergeWarden::with_github_tracker_provider`]. Only consulted
+///   when `verify_exists = true` and the resolved tracker kind is `GitHub`.
 ///
 /// # Returns
 ///
-/// A `ValidationResult` indicating whether a work item reference was found
-/// or if the validation was bypassed
+/// A [`WorkItemValidationResult`] indicating whether a work item reference
+/// was found (and, when `verify_exists = true`, resolved to an open work
+/// item), or if the validation was bypassed.
 ///
 /// # Examples
 ///
@@ -916,6 +1161,7 @@ pub fn check_pr_title(
 /// use merge_warden_core::checks::check_work_item_reference;
 /// use merge_warden_core::config::{BypassRule, CurrentPullRequestValidationConfiguration};
 ///
+/// # async fn example() {
 /// // PR author who can bypass validation
 /// let bypass_user = User {
 ///     id: 123,
@@ -935,15 +1181,28 @@ pub fn check_pr_title(
 /// let bypass_rule = BypassRule::new(true, vec!["bypass-user".to_string()]);
 /// let config = CurrentPullRequestValidationConfiguration::default();
 ///
-/// let result = check_work_item_reference(&pr_with_bypass, &bypass_rule, &config);
+/// let result = check_work_item_reference(
+///     &pr_with_bypass,
+///     &bypass_rule,
+///     &config,
+///     "owner",
+///     "repo",
+///     None,
+/// )
+/// .await;
 /// assert!(result.is_valid()); // Bypassed, so returns true
 /// assert!(result.was_bypassed()); // Indicates bypass was used
+/// # }
+/// # tokio::runtime::Runtime::new().unwrap().block_on(example());
 /// ```
-pub fn check_work_item_reference(
+pub async fn check_work_item_reference(
     pr: &PullRequest,
     bypass_rules: &BypassRule,
     current_configuration: &CurrentPullRequestValidationConfiguration,
-) -> ValidationResult {
+    repo_owner: &str,
+    repo_name: &str,
+    github_tracker_provider: Option<&dyn IssueTrackerProvider>,
+) -> WorkItemValidationResult {
     // Check if the user can bypass work item validation
     let user = pr.author.as_ref();
     if bypass_rules.can_bypass_validation(user) {
@@ -952,7 +1211,10 @@ pub fn check_work_item_reference(
             user: user.unwrap().login.clone(), // Safe unwrap since can_bypass_validation checks user existence
         };
 
-        return ValidationResult::bypassed(bypass_info);
+        return WorkItemValidationResult {
+            validation: ValidationResult::bypassed(bypass_info),
+            outcome: None,
+        };
     }
 
     // Validate/compile the configured pattern through the process-wide
@@ -968,20 +1230,202 @@ pub fn check_work_item_reference(
             // (via its `Display` impl) — the maintainer-facing framing is
             // applied exactly once, by `config_error_comment_body` in
             // `lib.rs`. See the matching comment in `check_pr_title` above.
-            return ValidationResult::config_error(e.to_string());
+            return WorkItemValidationResult {
+                validation: ValidationResult::config_error(e.to_string()),
+                outcome: None,
+            };
         }
     };
 
-    // If no bypass and the pattern is valid, perform normal validation
-    match &pr.body {
-        Some(body) => {
-            if regex.is_match(body) {
-                ValidationResult::valid()
-            } else {
-                ValidationResult::invalid()
+    // `verify_exists = false` (the default): absolute no-op path, identical
+    // to pre-Task-10 behaviour. Deliberately does NOT touch
+    // `current_configuration.tracker`, the tracker-provider factory, or the
+    // resolution cache.
+    if !current_configuration.verify_exists {
+        return match &pr.body {
+            Some(body) => {
+                if regex.is_match(body) {
+                    WorkItemValidationResult {
+                        validation: ValidationResult::valid(),
+                        outcome: None,
+                    }
+                } else {
+                    WorkItemValidationResult {
+                        validation: ValidationResult::invalid(),
+                        outcome: None,
+                    }
+                }
             }
+            None => WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: None,
+            },
+        };
+    }
+
+    // `verify_exists = true`: validate the tracker/profile configuration
+    // itself BEFORE any extraction or resolution attempt (issue-tracker.md
+    // §9.2: "unknown-profile / kind-mismatch / pattern-misalignment configs
+    // never reach a partially-resolved tracker call").
+    let synthetic_work_item_policy = crate::config::WorkItemPolicyConfig {
+        required: current_configuration.enforce_work_item_references,
+        pattern: current_configuration.work_item_reference_pattern.clone(),
+        label_if_missing: current_configuration.missing_work_item_label.clone(),
+        verify_exists: true,
+        tracker: current_configuration.tracker.clone(),
+    };
+    if let Err(e) = crate::config::validate_tracker_configuration(
+        &synthetic_work_item_policy,
+        &current_configuration.tracker_profiles,
+    ) {
+        return WorkItemValidationResult {
+            validation: ValidationResult::invalid(),
+            outcome: Some(WorkItemOutcome::ConfigurationInvalid(e.to_string())),
+        };
+    }
+
+    let extracted = extract_work_item_references(&regex, pr.body.as_deref().unwrap_or(""));
+    if extracted.is_empty() {
+        // No reference-shaped text at all: identical to the pre-existing
+        // "missing reference" path. `verify_exists` never changes this
+        // message — there is nothing to verify.
+        return WorkItemValidationResult {
+            validation: ValidationResult::invalid(),
+            outcome: None,
+        };
+    }
+
+    // Task 10.4: resolve the configured tracker provider once for this
+    // call, before resolving any individual reference. A failure here (no
+    // GitHub default injected for a GitHub-kind tracker, or the
+    // non-GitHub factory rejecting the tracker/profile combination) is
+    // reference-independent — every extracted reference would hit the
+    // identical error — so it is mapped and returned immediately rather
+    // than attempted once per reference.
+    let resolved_provider = match crate::tracker_provider::resolve_tracker_provider(
+        &current_configuration.tracker,
+        &current_configuration.tracker_profiles,
+        github_tracker_provider,
+    ) {
+        Ok(provider) => provider,
+        Err(e) => {
+            return WorkItemValidationResult {
+                validation: ValidationResult::invalid(),
+                outcome: Some(tracker_error_to_outcome(&e)),
+            };
         }
-        None => ValidationResult::invalid(),
+    };
+    let provider = resolved_provider.as_provider();
+
+    // Task 10.4: enforce the per-event reference-count cap, then resolve
+    // every capped reference in extraction order. `ToResolve` entries are
+    // resolved through the process-wide resolution cache; `PreResolvedNotFound`
+    // entries never touch the cache or the tracker at all.
+    let capped = crate::tracker_provider::cap_work_item_references(&extracted);
+    let identity = crate::tracker_provider::tracker_identity(
+        &current_configuration.tracker,
+        &current_configuration.tracker_profiles,
+        repo_owner,
+        repo_name,
+    );
+
+    resolve_and_aggregate_references(&capped, &identity, provider).await
+}
+
+/// Resolves every [`CappedReference`][crate::tracker_provider::CappedReference]
+/// in `capped` (Task 10.4), in order, then applies Task 10.5's aggregation
+/// rule to produce the final [`WorkItemValidationResult`].
+///
+/// A [`CappedReference::ToResolve`][crate::tracker_provider::CappedReference::ToResolve]
+/// entry is resolved through the process-wide
+/// [`crate::tracker_provider::WORK_ITEM_RESOLUTION_CACHE`]; a
+/// [`CappedReference::PreResolvedNotFound`][crate::tracker_provider::CappedReference::PreResolvedNotFound]
+/// entry never touches the cache or the tracker — its deterministic
+/// `WorkItemResolution::NotFound` outcome is read via
+/// [`CappedReference::pre_resolved`][crate::tracker_provider::CappedReference::pre_resolved]
+/// instead of being re-derived here.
+///
+/// **Aggregation rule**: the check passes when **at least one** resolution
+/// is `Found { state: Open }`. Otherwise it fails, and the reported
+/// [`WorkItemOutcome`] reflects the **first** non-`Open` outcome encountered,
+/// in extraction order — never the "worst" or "best" outcome among several.
+async fn resolve_and_aggregate_references(
+    capped: &[crate::tracker_provider::CappedReference],
+    identity: &str,
+    provider: &dyn IssueTrackerProvider,
+) -> WorkItemValidationResult {
+    let mut resolutions: Vec<Result<WorkItemResolution, IssueTrackerError>> =
+        Vec::with_capacity(capped.len());
+    for capped_reference in capped {
+        let resolution = match capped_reference.pre_resolved() {
+            Some(pre) => Ok(pre),
+            None => {
+                crate::tracker_provider::WORK_ITEM_RESOLUTION_CACHE
+                    .get_or_resolve(identity, provider, capped_reference.reference())
+                    .await
+            }
+        };
+        resolutions.push(resolution);
+    }
+
+    let passes = resolutions.iter().any(|resolution| {
+        matches!(
+            resolution,
+            Ok(WorkItemResolution::Found {
+                state: WorkItemState::Open
+            })
+        )
+    });
+
+    if passes {
+        return WorkItemValidationResult {
+            validation: ValidationResult::valid(),
+            outcome: None,
+        };
+    }
+
+    let outcome = resolutions
+        .into_iter()
+        .find_map(|resolution| match resolution {
+            Ok(WorkItemResolution::Found {
+                state: WorkItemState::Open,
+            }) => None,
+            Ok(WorkItemResolution::Found {
+                state: WorkItemState::Closed,
+            }) => Some(WorkItemOutcome::Closed),
+            Ok(WorkItemResolution::NotFound) => Some(WorkItemOutcome::NotFound),
+            Err(e) => Some(tracker_error_to_outcome(&e)),
+        });
+
+    WorkItemValidationResult {
+        validation: ValidationResult::invalid(),
+        outcome,
+    }
+}
+
+/// Maps an [`IssueTrackerError`] surfaced either by
+/// [`crate::tracker_provider::resolve_tracker_provider`] itself or by a
+/// resolved provider's own [`IssueTrackerProvider::resolve`] call to the
+/// [`WorkItemOutcome`] variant [`check_work_item_reference`] reports for it.
+///
+/// [`IssueTrackerError::RequestFailed`] maps to
+/// [`WorkItemOutcome::TrackerUnreachable`]. Both
+/// [`IssueTrackerError::AuthenticationFailed`] and
+/// [`IssueTrackerError::InvalidConfiguration`] map to
+/// [`WorkItemOutcome::AuthenticationFailed`] — per this task's own binding
+/// design note, [`WorkItemOutcome::ConfigurationInvalid`] is reserved
+/// exclusively for [`crate::config::validate_tracker_configuration`]'s
+/// pre-flight check (step a of the `verify_exists = true` path) and is
+/// never produced from a tracker-side response.
+fn tracker_error_to_outcome(error: &IssueTrackerError) -> WorkItemOutcome {
+    match error {
+        IssueTrackerError::RequestFailed(message) => {
+            WorkItemOutcome::TrackerUnreachable(message.clone())
+        }
+        IssueTrackerError::AuthenticationFailed(message)
+        | IssueTrackerError::InvalidConfiguration(message) => {
+            WorkItemOutcome::AuthenticationFailed(message.clone())
+        }
     }
 }
 
@@ -1107,12 +1551,26 @@ pub fn extract_closing_issue_reference(body: &str) -> Option<IssueReference> {
     //   2: full reference text
     //   3: issue number from #NNN            (same-repo)
     //   4: issue number from GH-NNN          (same-repo)
-    //   5: owner from full GitHub URL        (cross-repo)
-    //   6: repo  from full GitHub URL        (cross-repo)
-    //   7: issue number from full GitHub URL (cross-repo)
-    //   8: owner from owner/repo#NNN         (cross-repo, dots allowed)
-    //   9: repo  from owner/repo#NNN         (cross-repo, dots allowed)
-    //  10: issue number from owner/repo#NNN  (cross-repo)
+    //   5: owner from full GitHub URL        (cross-repo; retained in the
+    //      compiled pattern but no longer read directly here — see below)
+    //   6: repo  from full GitHub URL        (cross-repo; ditto)
+    //   7: issue number from full GitHub URL (cross-repo; ditto)
+    //   8: owner from owner/repo#NNN         (cross-repo, dots allowed; ditto)
+    //   9: repo  from owner/repo#NNN         (cross-repo, dots allowed; ditto)
+    //  10: issue number from owner/repo#NNN  (cross-repo; ditto)
+    //
+    // Task 11.1 refactor: the full-GitHub-URL and owner/repo#NNN branches
+    // (previously reconstructed from their own dedicated subgroup triples,
+    // groups 5-7 and 8-10 respectively) are now BOTH classified by calling
+    // the shared `parse_cross_project_shape` helper on group 2's whole
+    // matched text instead. Groups 5-10 remain part of the compiled pattern
+    // (the regex itself is unchanged) but are intentionally no longer read
+    // here. This is a pure internal refactor: observable behaviour —
+    // including the `(?i)`-driven case-insensitive matching of the
+    // `https://github.com/`/`/issues/` literals — is unchanged. See
+    // `check_tests.rs`'s `extract_closing_issue_reference` test block
+    // (left byte-for-byte unmodified) for the behavioural contract this
+    // refactor must not break.
     let regex = closing_issue_regex();
 
     for cap in regex.captures_iter(body) {
@@ -1130,30 +1588,261 @@ pub fn extract_closing_issue_reference(body: &str) -> Option<IssueReference> {
             }
         }
 
-        // https://github.com/owner/repo/issues/NNN
-        if let (Some(owner), Some(repo), Some(n)) = (cap.get(5), cap.get(6), cap.get(7)) {
-            if let Ok(issue_number) = n.as_str().parse::<u64>() {
-                return Some(IssueReference::CrossRepo {
-                    owner: owner.as_str().to_string(),
-                    repo: repo.as_str().to_string(),
-                    issue_number,
-                });
-            }
-        }
-
-        // owner/repo#NNN
-        if let (Some(owner), Some(repo), Some(n)) = (cap.get(8), cap.get(9), cap.get(10)) {
-            if let Ok(issue_number) = n.as_str().parse::<u64>() {
-                return Some(IssueReference::CrossRepo {
-                    owner: owner.as_str().to_string(),
-                    repo: repo.as_str().to_string(),
-                    issue_number,
-                });
+        // Full GitHub URL or owner/repo#NNN — both cross-repo shapes,
+        // classified via the shared helper on the whole matched reference
+        // text (group 2).
+        if let Some(full_text) = cap.get(2) {
+            let (hint, bare_key) = parse_cross_project_shape(full_text.as_str());
+            if let Some(hint) = hint {
+                if let (Ok(issue_number), Some((owner, repo))) =
+                    (bare_key.parse::<u64>(), hint.project.split_once('/'))
+                {
+                    return Some(IssueReference::CrossRepo {
+                        owner: owner.to_string(),
+                        repo: repo.to_string(),
+                        issue_number,
+                    });
+                }
             }
         }
     }
 
     None
+}
+
+/// Parses the cross-project shape (if any) out of an isolated work-item
+/// reference token — text already isolated by a regex's own "full
+/// reference text" capture group (group 2 of [`closing_issue_regex`],
+/// [`any_issue_regex`], and [`crate::config::WORK_ITEM_REGEX`] alike), never
+/// raw unstructured prose.
+///
+/// Reuses the same `owner/repo#N` / full-GitHub-URL recognition heuristic
+/// already shipped for issue-metadata propagation's
+/// [`IssueReference::CrossRepo`] (the branches both [`extract_closing_issue_reference`]
+/// and [`extract_any_issue_reference`] now delegate to this function),
+/// shared with [`extract_work_item_references`]'s `WorkItemReference.cross_project`
+/// population (Task 11.1, `docs/spec/interfaces/issue-tracker.md` §5).
+///
+/// Recognises exactly two cross-project shapes:
+/// - a full GitHub issue URL: `https://github.com/{owner}/{repo}/issues/{n}`,
+///   matched case-insensitively on the `https://github.com/`/`/issues/`
+///   literals — mirroring the `(?i)` flag the calling regexes above already
+///   apply to the whole pattern, including this shape.
+/// - the short form: `{owner}/{repo}#{n}`.
+///
+/// Both shapes require a non-empty `owner` and a non-empty `repo` segment,
+/// with no further `/` inside either.
+///
+/// Additionally recognises (Task 12 bug-fix) the bare, non-cross-project
+/// `#N` / case-insensitive `GH-N` shapes — anchored to the WHOLE isolated
+/// token — stripping the `#`/`GH-` prefix down to the bare numeral with no
+/// [`CrossProjectHint`] (there is no project-scoping information in this
+/// shape at all). This is required for
+/// [`merge_warden_issue_trackers::github::GitHubAdapter::resolve`], which
+/// parses [`WorkItemReference::key`] as a bare `u64` with no prefix
+/// stripping of its own — leaving the verbatim `"#N"`/`"GH-N"` text in the
+/// key, as this function did before Task 12, made `verify_exists = true`
+/// against the default (zero-config) GitHub tracker hard-fail every
+/// plain-shaped reference. Classification here is driven purely by the
+/// SHAPE of the already-isolated token, not by which [`TrackerKind`] is
+/// configured — a custom, non-GitHub operator pattern whose own capture
+/// happens to look like `#42` is stripped identically; one that looks like
+/// Jira's `PROJ-789` never matches either shape and is unaffected.
+///
+/// # Deliberately NOT unified with `parse_cross_project_reference`
+///
+/// `merge_warden_issue_trackers::github::parse_cross_project_reference`
+/// full-matches an already fully-isolated external token and, because that
+/// token carries no other structural guarantee, defends itself with a
+/// strict ASCII-alphanumeric-plus-`_.-` charset check. This function's
+/// inputs, by contrast, always arrive pre-shaped by one of the three regexes
+/// named above — each of which already constrains (or, for the full-URL
+/// owner/repo segments, deliberately WIDENS: `[^/\s]+`/`[^/]+`, broader than
+/// the owner/repo#N alternative's `[a-zA-Z0-9_.-]+`/`[a-zA-Z0-9_-]+`) the
+/// permitted charset per shape at the regex level. Re-imposing a single
+/// uniform charset filter here would either silently narrow
+/// `extract_closing_issue_reference`'s existing, already-shipped full-URL
+/// owner/repo acceptance (a forbidden behavioural change for this refactor)
+/// or fail to match `parse_cross_project_reference`'s own stricter,
+/// full-match-only contract — neither direction is correct for both
+/// call sites simultaneously. This divergence in input shape/invariants is
+/// this module's documented reason (Task 11.1) for NOT unifying all three
+/// functions into one shared implementation. `split_owner_repo`-style
+/// splitting logic is intentionally duplicated here rather than shared with
+/// `github.rs`, for the same reason — core must not depend on
+/// `issue_trackers`' private helpers, and the shapes differ enough that a
+/// shared private helper would need its own leaky abstraction.
+///
+/// # Returns
+///
+/// `(Some(CrossProjectHint { project: "owner/repo" }), "N")` for either
+/// cross-project shape — the second element is the bare issue-number text,
+/// with the `owner/repo` (and, for the URL shape, scheme/host/path) portion
+/// stripped.
+///
+/// `(None, "N")` for the bare `#N`/`GH-N` shape (Task 12 bug-fix) — the
+/// second element is the bare numeral text with the `#`/`GH-` prefix
+/// stripped, and no cross-project hint, since this shape carries no
+/// project-scoping information at all.
+///
+/// `(None, text)` — `text` returned verbatim — for every other shape (an
+/// operator-configured pattern's own, differently shaped capture, e.g.
+/// Jira's `PROJ-789`). This is the final fallback path, and matches the
+/// pre-Task-11 behaviour of using the matched text as the key unmodified
+/// for any shape not recognised above.
+fn parse_cross_project_shape(text: &str) -> (Option<CrossProjectHint>, &str) {
+    if let Some(result) = parse_full_github_url_shape(text) {
+        return result;
+    }
+    if let Some(result) = parse_owner_repo_hash_shape(text) {
+        return result;
+    }
+    if let Some(result) = parse_bare_numeral_shape(text) {
+        return result;
+    }
+    (None, text)
+}
+
+/// Classifies `text` as a full GitHub issue URL
+/// (`https://github.com/{owner}/{repo}/issues/{n}`), matched
+/// case-insensitively on the `https://github.com/`/`/issues/` literals —
+/// see [`parse_cross_project_shape`]'s own doc comment for why no further
+/// charset validation is applied to `owner`/`repo` here. Returns `None` when
+/// `text` does not have this shape at all.
+fn parse_full_github_url_shape(text: &str) -> Option<(Option<CrossProjectHint>, &str)> {
+    const PREFIX: &str = "https://github.com/";
+    let rest = strip_prefix_case_insensitive(text, PREFIX)?;
+
+    const MARKER: &str = "/issues/";
+    let marker_index = rest.to_ascii_lowercase().find(MARKER)?;
+    let path = &rest[..marker_index];
+    let issue_number = &rest[marker_index + MARKER.len()..];
+
+    build_cross_project_hint(path, issue_number)
+}
+
+/// Classifies `text` as the short cross-project form (`{owner}/{repo}#{n}`).
+/// Returns `None` when `text` does not have this shape at all (including
+/// plain `#N`, where there is no `/` before the `#`, and `GH-N`, which has
+/// no `#` at all).
+fn parse_owner_repo_hash_shape(text: &str) -> Option<(Option<CrossProjectHint>, &str)> {
+    let hash_index = text.find('#')?;
+    let (before, after) = (&text[..hash_index], &text[hash_index + 1..]);
+
+    build_cross_project_hint(before, after)
+}
+
+/// Classifies `text` as the bare `#N` or case-insensitive `GH-N` shape —
+/// anchored to the WHOLE input, start to end — stripping the recognised
+/// prefix down to the bare numeral. Returns `None` for anything else,
+/// including a non-digit suffix, no digits at all, or any extra leading
+/// character before the prefix (e.g. `"XGH-456"`).
+///
+/// Never produces a [`CrossProjectHint`]: by construction, this shape has
+/// no project-scoping component at all.
+///
+/// Only called once both [`parse_full_github_url_shape`] and
+/// [`parse_owner_repo_hash_shape`] have already returned `None` — see
+/// [`parse_cross_project_shape`].
+///
+/// # Security / panic-safety
+///
+/// The `"GH-"` prefix candidate is probed via [`strip_prefix_case_insensitive`]
+/// (never direct byte-index slicing), so arbitrary non-ASCII `text` (e.g. a
+/// custom operator-pattern capture containing a multibyte character
+/// immediately after a `"GH"`-looking prefix) can never land a slice index
+/// off a UTF-8 char boundary and panic — it instead falls through to `None`.
+/// The digit check uses `char::is_ascii_digit`, not a locale-aware/Unicode-digit
+/// predicate, so non-ASCII numerals (e.g. Arabic-Indic digits) are never
+/// misclassified as this shape.
+fn parse_bare_numeral_shape(text: &str) -> Option<(Option<CrossProjectHint>, &str)> {
+    if let Some(rest) = text.strip_prefix('#') {
+        return is_bare_digits(rest).then_some((None, rest));
+    }
+
+    const GH_PREFIX: &str = "GH-";
+    let rest = strip_prefix_case_insensitive(text, GH_PREFIX)?;
+    is_bare_digits(rest).then_some((None, rest))
+}
+
+/// Case-insensitively strips `prefix` from the start of `text`, returning the
+/// remainder, or `None` when `text` does not start with `prefix` at all.
+///
+/// Uses `str::get` (never direct byte-index slicing) to probe the candidate
+/// prefix, so a `text` shorter than `prefix`, or one whose byte length
+/// happens to exceed `prefix.len()` without `prefix.len()` itself landing on
+/// a UTF-8 char boundary (possible for arbitrary non-ASCII `text` — e.g. a
+/// custom operator pattern's own capture), can never panic — both cases fall
+/// through to `None` instead. Shared by [`parse_full_github_url_shape`]
+/// (`PREFIX = "https://github.com/"`) and [`parse_bare_numeral_shape`]
+/// (`GH_PREFIX = "GH-"`) — the only two shapes recognised by
+/// [`parse_cross_project_shape`] that match on a literal, case-insensitive
+/// prefix rather than a delimiter search (`parse_owner_repo_hash_shape`'s
+/// `#`) or a single-byte ASCII literal (`parse_bare_numeral_shape`'s own `#`
+/// branch, handled by plain `str::strip_prefix` since a one-byte ASCII
+/// prefix can never land off a char boundary).
+fn strip_prefix_case_insensitive<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let candidate = text.get(..prefix.len())?;
+    if !candidate.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    Some(&text[prefix.len()..])
+}
+
+/// Returns `true` when `text` is non-empty and every character is an ASCII
+/// digit (`'0'..='9'`) — never a locale-aware/Unicode-digit predicate, so
+/// non-ASCII numerals are rejected.
+fn is_bare_digits(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Shared tail of both [`parse_full_github_url_shape`] and
+/// [`parse_owner_repo_hash_shape`]: validates an already-split `owner/repo`
+/// candidate (not yet divided on `/`) together with an already-isolated
+/// issue-number candidate, and — only if both are well-formed — builds the
+/// `(Some(CrossProjectHint), bare_key)` pair both callers return.
+///
+/// `owner_repo` must split on its *first* `/` into two non-empty halves with
+/// no further `/` inside the second half (`repo`); `number_text` must be
+/// non-empty and every byte an ASCII digit. Returns `None` the moment either
+/// check fails — callers propagate that `None` as their own "not this
+/// shape" result via `?`/an `if let`.
+///
+/// # Security (Task 11.0 audit — confused-deputy dot-segment traversal)
+///
+/// Also rejects `owner`/`repo` when either is a WHOLE `.` or `..` segment.
+/// Without this, a PR body such as `"fixes https://github.com/../../issues/5"`
+/// or `"fixes ../..#5"` would produce a non-`None`
+/// `CrossProjectHint { project: "../.." }` that flows unchecked into
+/// `GitHubAdapter::resolve`, where `github_bot_sdk`'s own request-path
+/// construction (`format!` followed by `reqwest::Url::parse`) applies
+/// RFC3986 dot-segment normalisation, redirecting the bot's authenticated
+/// GitHub API request to a different endpoint entirely. Only a WHOLE segment
+/// match is rejected — a literal `.` WITHIN a longer segment (e.g.
+/// `"my.org"`) remains a valid, pre-existing naming convention and must
+/// continue to be accepted.
+fn build_cross_project_hint<'a>(
+    owner_repo: &str,
+    number_text: &'a str,
+) -> Option<(Option<CrossProjectHint>, &'a str)> {
+    if number_text.is_empty() || !number_text.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    let (owner, repo) = owner_repo.split_once('/')?;
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return None;
+    }
+    if owner == "." || owner == ".." || repo == "." || repo == ".." {
+        return None;
+    }
+
+    Some((
+        Some(CrossProjectHint {
+            project: format!("{owner}/{repo}"),
+        }),
+        number_text,
+    ))
 }
 
 /// Extracts the first issue reference from a pull request body, matching **any** supported
@@ -1197,12 +1886,29 @@ pub fn extract_any_issue_reference(body: &str) -> Option<IssueReference> {
     //   2: full reference text
     //   3: issue number from #NNN            (same-repo)
     //   4: issue number from GH-NNN          (same-repo)
-    //   5: owner from full GitHub URL        (cross-repo)
-    //   6: repo  from full GitHub URL        (cross-repo)
-    //   7: issue number from full GitHub URL (cross-repo)
-    //   8: owner from owner/repo#NNN         (cross-repo, dots allowed)
-    //   9: repo  from owner/repo#NNN         (cross-repo, dots allowed)
-    //  10: issue number from owner/repo#NNN  (cross-repo)
+    //   5: owner from full GitHub URL        (cross-repo; retained in the
+    //      compiled pattern but no longer read directly here — see below)
+    //   6: repo  from full GitHub URL        (cross-repo; ditto)
+    //   7: issue number from full GitHub URL (cross-repo; ditto)
+    //   8: owner from owner/repo#NNN         (cross-repo, dots allowed; ditto)
+    //   9: repo  from owner/repo#NNN         (cross-repo, dots allowed; ditto)
+    //  10: issue number from owner/repo#NNN  (cross-repo; ditto)
+    //
+    // Refactor pass (Task 11 Refactor): mirrors `extract_closing_issue_reference`'s
+    // own Task 11.1 refactor — the full-GitHub-URL and owner/repo#NNN branches
+    // are now BOTH classified by calling the shared `parse_cross_project_shape`
+    // helper on group 2's whole matched text, instead of reconstructing from
+    // their own dedicated subgroup triples (groups 5-7 and 8-10
+    // respectively). This closes the gap Task 11.1's own quality checklist
+    // ("confirm no duplicate parsing logic exists between the
+    // issue-metadata-propagation path and the new `WorkItemReference.cross_project`
+    // path") flagged but left unaddressed for this function specifically —
+    // see the Refactor pass notes in `.llm/findings/multiple-issue-trackers.md`.
+    // Groups 5-10 remain part of the compiled pattern (the regex itself is
+    // unchanged) but are intentionally no longer read here. Pure internal
+    // refactor: observable behaviour is unchanged — see `check_tests.rs`'s
+    // `extract_any_issue_reference` test block for the behavioural contract
+    // this refactor must not break.
     let regex = any_issue_regex();
 
     for cap in regex.captures_iter(body) {
@@ -1220,25 +1926,21 @@ pub fn extract_any_issue_reference(body: &str) -> Option<IssueReference> {
             }
         }
 
-        // https://github.com/owner/repo/issues/NNN
-        if let (Some(owner), Some(repo), Some(n)) = (cap.get(5), cap.get(6), cap.get(7)) {
-            if let Ok(issue_number) = n.as_str().parse::<u64>() {
-                return Some(IssueReference::CrossRepo {
-                    owner: owner.as_str().to_string(),
-                    repo: repo.as_str().to_string(),
-                    issue_number,
-                });
-            }
-        }
-
-        // owner/repo#NNN
-        if let (Some(owner), Some(repo), Some(n)) = (cap.get(8), cap.get(9), cap.get(10)) {
-            if let Ok(issue_number) = n.as_str().parse::<u64>() {
-                return Some(IssueReference::CrossRepo {
-                    owner: owner.as_str().to_string(),
-                    repo: repo.as_str().to_string(),
-                    issue_number,
-                });
+        // Full GitHub URL or owner/repo#NNN — both cross-repo shapes,
+        // classified via the shared helper on the whole matched reference
+        // text (group 2).
+        if let Some(full_text) = cap.get(2) {
+            let (hint, bare_key) = parse_cross_project_shape(full_text.as_str());
+            if let Some(hint) = hint {
+                if let (Ok(issue_number), Some((owner, repo))) =
+                    (bare_key.parse::<u64>(), hint.project.split_once('/'))
+                {
+                    return Some(IssueReference::CrossRepo {
+                        owner: owner.to_string(),
+                        repo: repo.to_string(),
+                        issue_number,
+                    });
+                }
             }
         }
     }

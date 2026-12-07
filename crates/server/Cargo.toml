@@ -10,6 +10,10 @@ version.workspace = true
 [dependencies]
 merge_warden_core = { path = "../core" }
 merge_warden_developer_platforms = { path = "../developer_platforms" }
+# Needed so `webhook.rs` can construct a `GitHubAdapter` and wire it via
+# `MergeWarden::with_github_tracker_provider` — the gap `webhook_tests.rs`'s
+# wiremock-based reachability tests below pin down (ADR-007 / FR-012/FR-013).
+merge_warden_issue_trackers = { path = "../issue_trackers" }
 async-trait = { workspace = true }
 axum = { workspace = true }
 bytes = "1.11.0"
@@ -41,6 +45,12 @@ http-body-util = "=0.1.3"
 # feature overlay (not on the main `opentelemetry_sdk` dependency above) so it
 # is only active for `cargo test`, never for the production binary.
 opentelemetry_sdk = { workspace = true, features = ["experimental_metrics_custom_reader"] }
+# Test-only: drives a WireMock-backed `GitHubClient` end to end through
+# `MergeWardenWebhookHandler::handle_pull_request`/`handle_status_event`, to
+# prove (or, before the fix, disprove) that a real `IssueTrackerProvider` is
+# wired for `verify_exists = true` + the default GitHub tracker. See
+# `webhook_tests.rs`.
+wiremock = "0.6"
 
 # See https://github.com/sfackler/rust-openssl/issues/1627
 [target.x86_64-unknown-linux-musl.dependencies]

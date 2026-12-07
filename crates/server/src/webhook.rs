@@ -15,7 +15,7 @@ use axum::{
 };
 use github_bot_sdk::{
     auth::{GitHubAppId, InstallationId, PrivateKey, SecretProvider},
-    client::GitHubClient,
+    client::{GitHubClient, InstallationClient},
     error::SecretError,
     events::{EventEnvelope, EventProcessor, ProcessorConfig},
     webhook::{WebhookHandler, WebhookReceiver, WebhookRequest},
@@ -30,6 +30,7 @@ use merge_warden_core::{
 };
 use merge_warden_developer_platforms::github::GitHubProvider;
 use merge_warden_developer_platforms::PullRequestProvider as _;
+use merge_warden_issue_trackers::{github::GitHubAdapter, IssueTrackerProvider};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, instrument, warn};
 
@@ -163,6 +164,23 @@ pub struct MergeWardenWebhookHandler {
     metrics: crate::metrics::Metrics,
 }
 
+/// Builds the GitHub-backed [`IssueTrackerProvider`] handed to
+/// [`MergeWarden::with_github_tracker_provider`] for `(owner, repo)`,
+/// reusing the given installation-scoped `installation_client`.
+///
+/// Centralises the one construction site duplicated across
+/// [`MergeWardenWebhookHandler::handle_pull_request`] (called once) and
+/// [`MergeWardenWebhookHandler::handle_status_event`] (called once per PR
+/// re-evaluated in its loop) — both need a fresh [`GitHubAdapter`] wired to
+/// the same credential already powering their [`GitHubProvider`].
+fn build_github_tracker_provider(
+    installation_client: InstallationClient,
+    owner: &str,
+    repo: &str,
+) -> Box<dyn IssueTrackerProvider> {
+    Box::new(GitHubAdapter::new(installation_client, owner, repo))
+}
+
 impl MergeWardenWebhookHandler {
     /// Creates a new handler from the given client and policy defaults.
     pub fn new(github_client: GitHubClient, policies: ApplicationDefaults) -> Self {
@@ -268,6 +286,12 @@ impl MergeWardenWebhookHandler {
                 ServerError::AuthError(format!("Failed to create installation client: {}", e))
             })?;
 
+        // Clone the installation client before it is consumed by
+        // `GitHubProvider::new`, so the same installation-scoped credential
+        // can also back the GitHub issue-tracker provider below. The clone
+        // is cheap: `InstallationClient` wraps an `Arc<GitHubClient>`.
+        let tracker_installation_client = installation_client.clone();
+
         let provider = GitHubProvider::new(installation_client);
         // Clone the provider before moving it into MergeWarden, so the same
         // installation-scoped client can also serve as the IssueMetadataProvider.
@@ -319,8 +343,12 @@ impl MergeWardenWebhookHandler {
             }
         };
 
+        let github_tracker_provider =
+            build_github_tracker_provider(tracker_installation_client, repo_owner, repo_name);
+
         let warden = MergeWarden::with_config(provider, validation_config)
             .with_issue_provider(Box::new(issue_provider))
+            .with_github_tracker_provider(github_tracker_provider)
             .with_metrics_recorder(Arc::new(crate::metrics::CoreMetricsRecorder::new(
                 self.metrics.clone(),
             )));
@@ -416,6 +444,12 @@ impl MergeWardenWebhookHandler {
                 ServerError::AuthError(format!("Failed to create installation client: {e}"))
             })?;
 
+        // Clone the installation client before it is consumed by
+        // `GitHubProvider::new`, so the same installation-scoped credential
+        // can also back the GitHub issue-tracker provider constructed below.
+        // The clone is cheap: `InstallationClient` wraps an `Arc<GitHubClient>`.
+        let tracker_installation_client = installation_client.clone();
+
         let provider = GitHubProvider::new(installation_client);
 
         let pr_numbers = provider
@@ -478,9 +512,15 @@ impl MergeWardenWebhookHandler {
 
         for pr_number in pr_numbers {
             let issue_provider = provider.clone();
+            let github_tracker_provider = build_github_tracker_provider(
+                tracker_installation_client.clone(),
+                repo_owner,
+                repo_name,
+            );
 
             let warden = MergeWarden::with_config(provider.clone(), validation_config.clone())
                 .with_issue_provider(Box::new(issue_provider))
+                .with_github_tracker_provider(github_tracker_provider)
                 .with_metrics_recorder(Arc::new(crate::metrics::CoreMetricsRecorder::new(
                     self.metrics.clone(),
                 )));

@@ -144,6 +144,25 @@ specific repository, you must set `enabled = false` explicitly in that repositor
 See [Configure Renovate stability labels](../how-to/configure-renovate-stability.md) for
 worked examples.
 
+### Exception: `verify_exists` is OR, not override
+
+`[policies.pullRequests.workItem].verify_exists` follows the same OR pattern as
+`renovate_stability.enabled`, for the same reason: once live issue-tracker verification is
+required by any tier, a lower-priority tier simply re-asserting the compiled-in default
+(`false`) must not silently turn it back off. The effective value is
+`application_default OR org_default OR repo_value` (evaluated pairwise through whichever
+tiers are configured), not "whichever tier set it last."
+
+`tracker` (the table selecting which issue tracker to verify against) follows the
+ordinary **non-default-wins** rule instead: whichever tier sets `tracker` to something
+other than the default (`kind = "github"`, no profile) wins, the same idiom already used
+for `pattern`. Unlike `verify_exists`, there is no accumulation across tiers — a
+repository that explicitly selects a tracker always overrides a higher tier's choice,
+and omitting the table defers to whatever a lower tier already selected.
+
+See [Configure work item validation](../how-to/configure-work-item-validation.md#verifying-the-reference-actually-resolves-verify_exists)
+for worked examples.
+
 ---
 
 ## Example (three-tier, no org policy)

@@ -111,6 +111,38 @@ for how those failures are handled instead.
 
 ---
 
+## Startup validation of tracker profiles
+
+If you define any `[policies.tracker_profiles.<name>]` entries (operator-defined
+connections to Azure DevOps, Jira, GitLab, or Linear — see
+[Application configuration schema — tracker profiles](../reference/app-config.md#policiestracker_profilesname)),
+each profile's `base_url` (where applicable) is validated at server startup, the same
+fail-fast treatment as `default_title_pattern`/`default_work_item_pattern` above:
+
+- `base_url` **must** be an `https://` URL. `linear` profiles have no `base_url` field and
+  are always valid in this respect.
+
+**If any profile fails this check, the server logs the problem, naming the profile, and
+exits immediately instead of starting:**
+
+```text
+Invalid tracker profile: profile "ado_internal": issue tracker configuration is invalid: tracker profile base_url must start with "https://", got: "http://my-ado-server.internal.example.com"
+```
+
+To recover, fix the offending profile's `base_url` in the file pointed to by
+`MERGE_WARDEN_CONFIG_FILE` and restart the server. This check runs once at startup, over
+every entry in `tracker_profiles`, not just the first malformed one encountered —
+correcting one profile may still leave the server failing to start if another profile is
+also misconfigured.
+
+This check only validates the connection (`base_url`); it does not validate that any
+repository referencing a given profile name by `profile` actually exists yet — an unknown
+or mismatched `profile` reference in a repository's own `.github/merge-warden.toml` is a
+separate, per-repository configuration error (see
+[Per-repository configuration schema — tracker](../reference/per-repo-config.md#policiespullrequestsworkitemtracker)).
+
+---
+
 ## Choosing a broken default-branch config policy
 
 If a repository's `.github/merge-warden.toml` on its **default branch** becomes malformed
@@ -174,5 +206,6 @@ enforces no policies until repositories provide their own `.github/merge-warden.
 ## Related
 
 - [Application configuration schema](../reference/app-config.md)
+- [Configure work item validation](configure-work-item-validation.md)
 - [Configuration precedence](../explanation/config-precedence.md)
 - [Why there are two configuration files](../explanation/two-config-files.md)
