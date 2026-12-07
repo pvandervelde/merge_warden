@@ -608,7 +608,7 @@ async fn test_resolve_sends_bearer_authorization_header_with_exact_token_value()
     // represents for genuine Jira Cloud tenants.
     let server = MockServer::start().await;
     mount_happy_path(&server, "PROJ-123", "new").await;
-    let token = "s3cr3t-jira-token-value";
+    let token = "fake-test-jira-token-not-a-real-secret";
     let env_var = test_token_env_var("BEARER_AUTH_HEADER");
     std::env::set_var(&env_var, token);
     let provider = adapter(&server.uri(), PROJECT_KEY, &env_var);

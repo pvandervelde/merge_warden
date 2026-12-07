@@ -655,7 +655,7 @@ async fn test_resolve_sends_private_token_header_with_exact_token_value() {
     // those auth styles fails this test.
     let server = MockServer::start().await;
     mount_happy_path(&server, PROJECT_PATH, "42", "opened").await;
-    let token = "s3cr3t-gitlab-pat-value";
+    let token = "fake-test-gitlab-pat-not-a-real-secret";
     let env_var = test_token_env_var("PRIVATE_TOKEN_HEADER");
     std::env::set_var(&env_var, token);
     let provider = adapter(&server.uri(), PROJECT_PATH, &env_var);

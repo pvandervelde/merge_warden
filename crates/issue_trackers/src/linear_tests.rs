@@ -894,7 +894,7 @@ async fn test_resolve_sends_raw_token_authorization_header_with_no_bearer_prefix
     // other `Authorization`-header-using adapter in this crate (Jira).
     let server = MockServer::start().await;
     mount_happy_path(&server, "started").await;
-    let token = "s3cr3t-linear-api-key-value";
+    let token = "fake-test-linear-api-key-not-a-real-secret";
     let env_var = test_token_env_var("RAW_AUTH_HEADER");
     std::env::set_var(&env_var, token);
     let provider = adapter(&endpoint_for(&server), TEAM_KEY, &env_var);

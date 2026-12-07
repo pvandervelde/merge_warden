@@ -846,7 +846,7 @@ async fn test_resolve_missing_auth_token_env_var_returns_invalid_configuration()
 async fn test_resolve_sends_empty_username_and_pat_as_basic_auth_password() {
     let server = MockServer::start().await;
     mount_happy_path(&server, "456", "Bug", "Active", &[("Active", "InProgress")]).await;
-    let pat = "s3cr3t-pat-value";
+    let pat = "fake-test-ado-pat-not-a-real-secret";
     let env_var = test_pat_env_var("BASIC_AUTH_HEADER");
     std::env::set_var(&env_var, pat);
     let provider = adapter(&server.uri(), ORG, PROJECT, &env_var);
