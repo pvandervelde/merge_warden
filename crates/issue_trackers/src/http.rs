@@ -93,11 +93,15 @@ pub const MAX_RESPONSE_BODY_BYTES: u64 = 1024 * 1024;
 pub struct CappedResponse {
     /// The HTTP status code the tracker responded with.
     pub status: reqwest::StatusCode,
-    /// The response body, truncated to at most [`MAX_RESPONSE_BODY_BYTES`]
-    /// bytes read — this field is only ever populated when the body did not
-    /// exceed the cap; an oversized body produces
+    /// The complete response body. Never truncated: this field is only ever
+    /// populated when the body's total size did not exceed
+    /// [`MAX_RESPONSE_BODY_BYTES`]; an oversized body produces
     /// [`IssueTrackerError::RequestFailed`] instead of a partially-filled
-    /// value here.
+    /// value here. The check runs after each chunk is appended (not before),
+    /// so the *peak* buffer size while streaming can briefly exceed the cap
+    /// by up to one chunk's length — see
+    /// [`send_and_read_capped_with_limit`]'s loop — but the final value
+    /// stored here never does.
     pub body: Vec<u8>,
 }
 
@@ -363,6 +367,44 @@ where
     }
 }
 
+/// Parses `base_url` and, if its host is an IP literal (as opposed to a
+/// hostname), rejects it when [`is_blocked_address`] considers that address
+/// blocked. An IP-literal host is never passed through [`HardenedResolver`]
+/// — there is no DNS lookup to intercept for it — so without this check a
+/// `base_url` such as `https://169.254.169.254` would bypass §6 point 3
+/// entirely: the string would pass [`TrackerProfile::validate`]'s
+/// `https://`-prefix check, and [`HardenedResolver`] would never run because
+/// `reqwest` connects to an IP-literal host directly, with no resolution
+/// step to intercept.
+///
+/// Ordinary hostnames are deliberately left unchecked here: whether *they*
+/// resolve to a blocked address is [`HardenedResolver`]'s job, re-verified
+/// on every connection attempt (the DNS-rebinding-safe property) rather than
+/// once at config-validation time against a single snapshot resolution.
+///
+/// Called from [`TrackerProfile::validate`] and, transitively, from
+/// [`build_hardened_client`] (which calls `validate` before constructing the
+/// client) — so there is exactly one implementation of this check, not two
+/// independently-maintained copies that could drift apart.
+pub(crate) fn reject_blocked_ip_literal_host(base_url: &str) -> Result<(), IssueTrackerError> {
+    let url = url::Url::parse(base_url).map_err(|err| {
+        IssueTrackerError::InvalidConfiguration(format!(
+            "tracker profile base_url is not a valid URL: {base_url:?} ({err})"
+        ))
+    })?;
+    let blocked = match url.host() {
+        Some(url::Host::Ipv4(ip)) => is_blocked_address(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => is_blocked_address(IpAddr::V6(ip)),
+        Some(url::Host::Domain(_)) | None => false,
+    };
+    if blocked {
+        return Err(IssueTrackerError::InvalidConfiguration(format!(
+            "tracker profile base_url resolves to a blocked IP-literal host: {base_url:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Builds the hardened `reqwest::Client` every non-GitHub adapter
 /// (`azure_devops`, `jira`, `gitlab`, `linear`) must use for outbound
 /// requests against `profile`'s connection (§6, full checklist, no
@@ -409,6 +451,20 @@ pub fn build_github_exempt_client() -> Result<reqwest::Client, IssueTrackerError
 /// resolver-wiring behaviour against a local plaintext test double without
 /// needing a TLS-terminated server — the two public functions above are the
 /// only construction path available to an adapter outside this module.
+///
+/// # Deliberately does not call `ClientBuilder::no_proxy`
+///
+/// `reqwest`'s default behaviour of honouring `HTTP_PROXY`/`HTTPS_PROXY`/
+/// `NO_PROXY` environment variables is left in place. §6's threat model is an
+/// attacker-controlled `base_url` or DNS response reaching an address the
+/// *operator* did not intend (SSRF-style); it does not include an attacker
+/// who can set this process's environment variables, since that is already
+/// host compromise with far broader consequences than this module could
+/// mitigate. An operator legitimately running behind a corporate egress
+/// proxy needs these variables honoured to reach any tracker at all, so
+/// disabling them unconditionally would break real deployments for no
+/// corresponding defense-in-depth benefit. (Reviewed in response to
+/// automated PR review of #384; accepted as-is rather than changed.)
 pub(crate) fn build_client_with_hardening(
     resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
     https_only: bool,
@@ -519,6 +575,15 @@ pub(crate) async fn send_and_read_capped_with_limit(
 /// "spec-anticipated," not speculative: the single unlikely case this guards
 /// is a future `reqwest` version, intermediary proxy, or misconfiguration
 /// that causes a redirect to be followed despite the policy.
+///
+/// Rejects as soon as *any* resolved address is blocked, not only when
+/// *every* resolved address is — a `resolver` that is not itself a
+/// [`HardenedResolver`] (this function is generic over `R: Resolve` and does
+/// not require one) would otherwise hand back a mixed public/private
+/// address list unfiltered, and accepting that list because at least one
+/// address looked public would leave open exactly the DNS-rebinding/
+/// multi-answer shape this function exists to guard against. (Tightened in
+/// response to automated PR review of #384.)
 pub async fn revalidate_redirect_target<R>(
     location: &str,
     resolver: &R,
@@ -559,10 +624,10 @@ where
         })?
         .collect();
 
-    if addrs.iter().all(|addr| is_blocked_address(addr.ip())) {
+    if addrs.iter().any(|addr| is_blocked_address(addr.ip())) {
         return Err(IssueTrackerError::RequestFailed(format!(
-            "redirect target host {host:?} resolved only to blocked (loopback/link-local/private/\
-             cloud-metadata) addresses"
+            "redirect target host {host:?} resolved to at least one blocked (loopback/link-local/\
+             private/cloud-metadata) address"
         )));
     }
 

@@ -29,6 +29,7 @@
 //! future adapters will.
 
 use super::*;
+use crate::http::is_blocked_address;
 use crate::IssueTrackerError;
 use proptest::prelude::*;
 
@@ -1007,6 +1008,94 @@ fn test_tracker_profile_validate_error_is_invalid_configuration_variant() {
 }
 
 // ---------------------------------------------------------------------------
+// IP-literal `base_url` must not bypass DNS-rebinding-safe IP blocking
+// ---------------------------------------------------------------------------
+//
+// `TrackerProfile::validate`'s `https://` string check says nothing about
+// *what* follows the scheme. `crate::http::HardenedResolver` only runs when
+// `reqwest` actually needs to resolve a *hostname* — an IP-literal `base_url`
+// (e.g. `https://169.254.169.254/`) is never resolved at all, since the
+// literal address IS the connection target, so the resolver's
+// `is_blocked_address` filter never gets a chance to run. `validate()` must
+// independently reject a `base_url` whose host is already a blocked IP
+// literal, closing this gap at config-validation time rather than relying
+// solely on the resolver (defense-in-depth is layered the other direction
+// too: `build_hardened_client` re-checks this at client-construction time).
+// Found via automated PR review of #384.
+
+#[test]
+fn test_tracker_profile_validate_rejects_loopback_ipv4_literal_base_url() {
+    let profile = TrackerProfile::Jira {
+        base_url: "https://127.0.0.1".to_string(),
+        auth_token_env: "JIRA_API_TOKEN".to_string(),
+    };
+    match profile.validate() {
+        Err(IssueTrackerError::InvalidConfiguration(_)) => {}
+        other => panic!("expected Err(InvalidConfiguration), got {other:?}"),
+    }
+}
+
+#[test]
+fn test_tracker_profile_validate_rejects_cloud_metadata_ipv4_literal_base_url() {
+    let profile = TrackerProfile::AzureDevOps {
+        base_url: "https://169.254.169.254".to_string(),
+        auth_token_env: "ADO_PAT".to_string(),
+    };
+    match profile.validate() {
+        Err(IssueTrackerError::InvalidConfiguration(_)) => {}
+        other => panic!("expected Err(InvalidConfiguration), got {other:?}"),
+    }
+}
+
+#[test]
+fn test_tracker_profile_validate_rejects_private_ipv4_literal_base_url_with_port() {
+    let profile = TrackerProfile::GitLab {
+        base_url: "https://10.0.0.5:8443".to_string(),
+        auth_token_env: "GITLAB_TOKEN".to_string(),
+    };
+    match profile.validate() {
+        Err(IssueTrackerError::InvalidConfiguration(_)) => {}
+        other => panic!("expected Err(InvalidConfiguration), got {other:?}"),
+    }
+}
+
+#[test]
+fn test_tracker_profile_validate_rejects_loopback_ipv6_literal_base_url() {
+    let profile = TrackerProfile::Jira {
+        base_url: "https://[::1]".to_string(),
+        auth_token_env: "JIRA_API_TOKEN".to_string(),
+    };
+    match profile.validate() {
+        Err(IssueTrackerError::InvalidConfiguration(_)) => {}
+        other => panic!("expected Err(InvalidConfiguration), got {other:?}"),
+    }
+}
+
+#[test]
+fn test_tracker_profile_validate_accepts_public_ipv4_literal_base_url() {
+    // Confirms the fix doesn't overcorrect: an IP literal is only rejected
+    // when it is itself blocked, not merely for being a literal rather than
+    // a hostname (an operator may legitimately point a profile at a public
+    // IP address, e.g. for an on-prem server with no DNS entry).
+    let profile = TrackerProfile::GitLab {
+        base_url: "https://8.8.8.8".to_string(),
+        auth_token_env: "GITLAB_TOKEN".to_string(),
+    };
+    assert!(profile.validate().is_ok());
+}
+
+#[test]
+fn test_tracker_profile_validate_accepts_ordinary_hostname_base_url() {
+    // Confirms the fix doesn't accidentally try to parse/reject a normal
+    // hostname as if it were an IP literal.
+    let profile = TrackerProfile::Jira {
+        base_url: "https://my-team.atlassian.net".to_string(),
+        auth_token_env: "JIRA_API_TOKEN".to_string(),
+    };
+    assert!(profile.validate().is_ok());
+}
+
+// ---------------------------------------------------------------------------
 // Tier 2: adversarial — validate_scoping_identifier: organization
 // ---------------------------------------------------------------------------
 
@@ -1671,12 +1760,33 @@ proptest! {
     }
 
     /// Any `base_url` that does start with `https://` must be accepted by
-    /// [`TrackerProfile::validate`] for a self-hostable tracker kind.
+    /// [`TrackerProfile::validate`] for a self-hostable tracker kind --
+    /// *unless* the generated `rest` happens to produce either (a) a string
+    /// that is not a well-formed URL at all (e.g. the empty-host case
+    /// `"https://"`, which `url::Url::parse` itself rejects with
+    /// `EmptyHost`), or (b) an IP-literal host inside a blocked range
+    /// (loopback/private/link-local/etc.), which the IP-literal-blocking fix
+    /// added below correctly rejects. The charset here (`[A-Za-z0-9./-]`)
+    /// can in principle generate an IP-shaped string like `"127.0.0.1"` from
+    /// digits and dots alone, or an empty string, so both must be excluded
+    /// rather than asserted to pass -- a stale property predating that fix,
+    /// same pattern as other "generator can legitimately produce the
+    /// now-correctly-rejected shape" corrections already made elsewhere in
+    /// this crate's test suite.
     #[test]
     fn test_tracker_profile_validate_accepts_any_https_base_url(
         rest in "[A-Za-z0-9./-]{0,32}",
     ) {
         let base_url = format!("https://{rest}");
+        let parsed = reqwest::Url::parse(&base_url).ok();
+        let host = parsed.as_ref().and_then(|u| u.host().map(|h| h.to_owned()));
+        prop_assume!(host.is_some());
+        let is_blocked_ip_literal = host.is_some_and(|host| match host {
+            url::Host::Ipv4(ip) => is_blocked_address(std::net::IpAddr::V4(ip)),
+            url::Host::Ipv6(ip) => is_blocked_address(std::net::IpAddr::V6(ip)),
+            url::Host::Domain(_) => false,
+        });
+        prop_assume!(!is_blocked_ip_literal);
         let profile = TrackerProfile::Jira {
             base_url,
             auth_token_env: "JIRA_API_TOKEN".to_string(),

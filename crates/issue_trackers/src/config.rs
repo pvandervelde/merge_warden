@@ -143,9 +143,26 @@ impl TrackerProfile {
 
     /// Validates the HTTPS-only outbound-connection requirement (§6 point
     /// 1): every self-hostable variant's `base_url` must be an `https://`
-    /// URL. [`TrackerProfile::Linear`] has no `base_url` field and is
-    /// therefore always valid here by construction — there is nothing to
-    /// check.
+    /// URL, AND — if `base_url`'s host is an IP literal rather than a
+    /// hostname — that literal must not fall inside a blocked range
+    /// ([`crate::http::is_blocked_address`]). [`TrackerProfile::Linear`] has
+    /// no `base_url` field and is therefore always valid here by
+    /// construction — there is nothing to check.
+    ///
+    /// # Why the IP-literal check exists here, not only in `HardenedResolver`
+    ///
+    /// [`crate::http::HardenedResolver`] (§6 point 3's DNS-rebinding defense)
+    /// only ever runs when `reqwest` needs to resolve a *hostname* to an IP
+    /// address. A `base_url` whose host is ALREADY an IP literal (e.g.
+    /// `https://169.254.169.254/`) is never resolved at all — the literal
+    /// address IS the connection target — so the resolver's filter never
+    /// gets a chance to run, and a blocked address reachable only via an
+    /// IP-literal `base_url` would otherwise bypass §6 point 3 entirely.
+    /// This check closes that gap at config-validation time; a mirroring
+    /// check also runs at client-construction time in
+    /// [`crate::http::build_hardened_client`] as defense-in-depth, since
+    /// that function's own callers are not required to have called this
+    /// method first. (Found via automated PR review of #384.)
     ///
     /// Looping this eagerly over every `ApplicationDefaults.tracker_profiles`
     /// entry at server startup (so a malformed operator profile fails
@@ -161,13 +178,13 @@ impl TrackerProfile {
             TrackerProfile::Linear { .. } => return Ok(()),
         };
 
-        if base_url.starts_with("https://") {
-            Ok(())
-        } else {
-            Err(IssueTrackerError::InvalidConfiguration(format!(
+        if !base_url.starts_with("https://") {
+            return Err(IssueTrackerError::InvalidConfiguration(format!(
                 "tracker profile base_url must start with \"https://\", got: {base_url:?}"
-            )))
+            )));
         }
+
+        crate::http::reject_blocked_ip_literal_host(base_url)
     }
 }
 

@@ -1506,18 +1506,25 @@ async fn mount_minimal_process_pull_request_mocks_non_default_tracker(
 /// documents and exploits from the other direction.
 ///
 /// This test instead configures the Jira profile's `base_url` as
-/// `https://<this wiremock server's own host:port>` — passing every
+/// `https://localhost:<this wiremock server's own port>` — passing every
 /// config-time validation (`https://` prefix, matching profile kind,
-/// scoping charset, tracker/pattern alignment) — so the REAL `JiraAdapter`
-/// is constructed and its REAL `resolve()` is actually invoked, attempting
-/// a genuine TLS handshake against the (plaintext-only) `wiremock`
-/// listener. That handshake can only ever fail, which `JiraAdapter::resolve`
-/// surfaces as `IssueTrackerError::RequestFailed(reqwest's own error text)`,
-/// correctly mapped to `WorkItemOutcome::TrackerUnreachable` and rendered as
-/// a distinct, maintainer-facing PR comment whose embedded detail text
-/// includes the real `reqwest::Error` — which in turn embeds the target
-/// URL, so the comment itself proves a genuine attempt was made against
-/// *this test's* Jira endpoint (not GitHub's).
+/// scoping charset, tracker/pattern alignment, and — since the IP-literal-
+/// blocking fix added in response to automated PR review of #384 —
+/// `TrackerProfile::validate`'s IP-literal check too, because `localhost` is
+/// a hostname, not an IP literal) — so the REAL `JiraAdapter` is
+/// constructed and its REAL `resolve()` is actually invoked, attempting a
+/// genuine DNS resolution and (had resolution not been blocked) TLS
+/// handshake against the (plaintext-only) `wiremock` listener. `localhost`
+/// resolves (via `HardenedResolver`'s real `tokio::net::lookup_host` call)
+/// to a loopback address, which `HardenedResolver` then blocks
+/// post-resolution (§6 point 3) — so this request, too, can only ever fail,
+/// just one step earlier than a TLS handshake. `JiraAdapter::resolve`
+/// surfaces this as `IssueTrackerError::RequestFailed(reqwest's own error
+/// text)`, correctly mapped to `WorkItemOutcome::TrackerUnreachable` and
+/// rendered as a distinct, maintainer-facing PR comment whose embedded
+/// detail text includes the real `reqwest::Error` — which in turn embeds the
+/// target URL, so the comment itself proves a genuine attempt was made
+/// against *this test's* Jira endpoint (not GitHub's).
 ///
 /// This is the strongest assertion achievable without weakening ADR-007's
 /// HTTPS-only production hardening (which a verification task must not do):
@@ -1541,12 +1548,22 @@ async fn handle_pull_request_wires_non_default_tracker_through_real_bootstrap() 
     let token_env_var = "MERGE_WARDEN_TEST_JIRA_TOKEN_WEBHOOK_NON_DEFAULT_TRACKER_E2E";
     std::env::set_var(token_env_var, "test-token-value");
 
-    // `server.uri()` is `http://127.0.0.1:PORT` — swap only the scheme so
-    // the configured profile's `base_url` passes every `https://`-prefix
-    // check while still pointing at this test's real, plaintext wiremock
-    // listener (see this test's own doc comment for why the connection
-    // itself can never actually complete).
-    let https_base_url = server.uri().replacen("http://", "https://", 1);
+    // `server.uri()` is `http://127.0.0.1:PORT`. Swapping only the scheme
+    // (keeping the `127.0.0.1` literal) is deliberately NOT done here: since
+    // the IP-literal-blocking fix (automated PR review of #384), a
+    // `base_url` whose host is the loopback literal `127.0.0.1` is rejected
+    // by `TrackerProfile::validate` at config-validation time, before
+    // `JiraAdapter::new`/`build_hardened_client` ever attempts a network
+    // call — which would make this test fail before reaching the real
+    // network-attempt path it exists to exercise. Using the hostname
+    // `localhost` instead (same port) is not an IP literal, so it passes
+    // that config-time check; `HardenedResolver` then resolves it via a
+    // genuine `tokio::net::lookup_host` call (ordinarily to `127.0.0.1`/
+    // `::1`) and blocks the result post-resolution instead, preserving a
+    // real DNS-resolution-and-network-attempt path (see this test's own doc
+    // comment for the full rationale).
+    let host_port_literal = server.address();
+    let https_base_url = format!("https://localhost:{}", host_port_literal.port());
 
     let mut tracker_profiles = std::collections::HashMap::new();
     tracker_profiles.insert(

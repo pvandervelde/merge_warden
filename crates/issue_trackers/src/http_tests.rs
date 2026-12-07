@@ -1304,6 +1304,28 @@ async fn test_revalidate_redirect_target_rejects_a_target_resolving_to_cloud_met
 }
 
 #[tokio::test]
+async fn test_revalidate_redirect_target_rejects_when_only_one_of_several_resolved_addresses_is_blocked(
+) {
+    // A plain `FakeResolver`, not wrapped in `HardenedResolver` — proves the
+    // `any`-blocked check inside `revalidate_redirect_target` itself is what
+    // rejects this, not `HardenedResolver`'s own pre-filtering (which would
+    // otherwise mask the bug this test guards: see http.rs's updated doc
+    // comment on `revalidate_redirect_target`).
+    let resolver = FakeResolver::single_many(vec![
+        SocketAddr::new(v4(93, 184, 216, 34), 443),
+        SocketAddr::new(v4(127, 0, 0, 1), 443),
+    ]);
+
+    let result = revalidate_redirect_target("https://mixed.example.test/path", &resolver).await;
+
+    assert!(
+        result.is_err(),
+        "a redirect target resolving to even one blocked address among several must be rejected, \
+         not accepted because another resolved address looks public; got {result:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_revalidate_redirect_target_rejects_a_malformed_location() {
     let resolver = HardenedResolver::with_inner(FakeResolver::single(SocketAddr::new(
         v4(93, 184, 216, 34),

@@ -51,6 +51,15 @@ thiserror = { workspace = true }
 # `ClientBuilder::timeout`). `dev-dependencies` below still pulls `full` for
 # the test-only raw-socket double and `#[tokio::test]`.
 tokio = { workspace = true, features = ["net", "time"] }
+# `TrackerProfile::validate`/`build_hardened_client` (`src/config.rs`,
+# `src/http.rs`) parse `base_url` to detect an IP-literal host (as opposed to
+# a hostname) so `is_blocked_address` can be applied directly — an IP literal
+# is never resolved by `HardenedResolver`, since there is no DNS lookup to
+# intercept, which would otherwise let an IP-literal `base_url` bypass §6
+# point 3 entirely. Already present transitively (pinned to the same `2.5.9`
+# resolved version) via `reqwest`; made direct rather than relying on
+# `reqwest::Url` to re-export the `Host` type it does not expose publicly.
+url = "=2.5.9"
 
 [dev-dependencies]
 # Test-only re-computation of the `Basic base64(":" + pat)` Authorization
