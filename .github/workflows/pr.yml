@@ -533,3 +533,36 @@ jobs:
           cargo test --package merge-warden-integration-tests --test pull_request_validation_workflow -- --ignored --nocapture || failed=1
           cargo test --package merge-warden-integration-tests --test concurrent_processing -- --nocapture || failed=1
           exit $failed
+
+  # Aggregate gate: a single check that succeeds only when every other job in
+  # this workflow succeeded or was skipped. Required by the 'require-ci'
+  # repository ruleset, so it must keep the name 'ci-result'.
+  ci-result:
+    name: ci-result
+    if: ${{ always() }}
+    needs:
+      - osv-scan-rust
+      - cargo-audit
+      - security-gate
+      - changes
+      - check
+      - rustfmt
+      - clippy
+      - cargo-deny
+      - test
+      - doc-test
+      - docker-build-validate
+      - build-cli-validate
+      - integration-tests
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Fail if any job did not succeed
+        if: >-
+          ${{ contains(needs.*.result, 'failure')
+            || contains(needs.*.result, 'cancelled') }}
+        run: |
+          echo "At least one CI job failed or was cancelled."
+          exit 1
+      - name: Report success
+        run: echo "All CI jobs succeeded or were skipped."
